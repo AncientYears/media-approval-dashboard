@@ -740,7 +740,13 @@ export default function TrackerRecoveryModal({ onClose }: { onClose: () => void 
                             </div>
                             {orphanErrors[o.path] && <div className="tor-error tracker-orphan-error">{orphanErrors[o.path]}</div>}
                           </div>
-                          {o.matchedRequest && content !== "none" && (
+                          {/* Offered whenever there is something to process, even
+                              with no matched request: the server re-resolves the
+                              owner and its refusal ("link this release to a
+                              request first") is the actionable next step. Hiding
+                              the button dead-ended exactly the packed releases
+                              this action exists for. */}
+                          {content && content !== "none" && (
                             <button
                               className="btn btn-small btn-secondary"
                               disabled={globalBusy || delBusy || wsBusy}
