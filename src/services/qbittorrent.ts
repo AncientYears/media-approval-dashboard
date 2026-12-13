@@ -246,7 +246,7 @@ export class QBittorrentService {
     if (fileIndexes.length === 0) return;
     await this.post(
       "/api/v2/torrents/filePrio",
-      `hash=${encodeURIComponent(hash)}&id=${fileIndexes.join(",")}&prio=${prio}`,
+      `hash=${encodeURIComponent(hash)}&id=${fileIndexes.join("|")}&priority=${prio}`,
     );
   }
 

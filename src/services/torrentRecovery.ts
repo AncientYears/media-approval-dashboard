@@ -421,6 +421,28 @@ export function planMatches(
         return a.path.localeCompare(b.path);
       });
 
+    const sameReleaseAsContent = (candidatePath: string): boolean => {
+      const dir = path.dirname(candidatePath);
+      if (contentDirs.has(dir)) return true;
+      // A bluray's sidecars live in different subdirs than its streams (PLAYLIST/
+      // CLIPINF vs STREAM), but they are the SAME release. Scope to the same
+      // top-level entry under a managed root as any matched content file — never
+      // across releases, never across roots.
+      for (const root of [roots.downloadMovies, roots.downloadTv, roots.processedMovies, roots.processedTv, roots.libraryMovies, roots.libraryTv]) {
+        if (!root) continue;
+        const r = path.resolve(root);
+        const rel = path.relative(r, candidatePath);
+        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+        const top = rel.split(path.sep)[0];
+        for (const cd of contentDirs) {
+          const relCd = path.relative(r, cd);
+          if (!relCd || relCd.startsWith("..") || path.isAbsolute(relCd)) continue;
+          if (relCd.split(path.sep)[0] === top) return true;
+        }
+      }
+      return false;
+    };
+
     const consider = (fileIdx: number, torrentPath: string, length: number, scopeToContentDirs: boolean) => {
       let candidates = (bySize.get(length) || []).filter((v) => !used.has(`${v.dev}:${v.ino}`));
       // The download tree keeps every release name verbatim — nothing ever renames
@@ -431,7 +453,7 @@ export function planMatches(
       candidates = candidates.filter(
         (v) => v.tree !== "download" || leaf(path.basename(v.path)) === leaf(path.basename(torrentPath)),
       );
-      if (scopeToContentDirs) candidates = candidates.filter((v) => contentDirs.has(path.dirname(v.path)));
+      if (scopeToContentDirs) candidates = candidates.filter((v) => sameReleaseAsContent(v.path));
       if (candidates.length === 0) {
         missing.push({
           torrentPath,
