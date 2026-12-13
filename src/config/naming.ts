@@ -1572,11 +1572,18 @@ export function parseReleaseTags(baseName: string, vendors?: readonly string[] |
     }
     // "PLDUB", "PL-DUB", "PL.DUB" — the country code glued to a dub marker.
     // Split on any of the usual separators, or none at all.
-    const dubbed = at.toUpperCase().match(/^([A-Z]{2})[-_.]?(?:DUB|DUBBED|DUBBING)$/);
+    // "PLDUB", "PL-DUB", "ENG-DUBBING" — a country code glued to a dub marker.
+    // Accept 2-3 letter codes that resolve to a known language (ENG->EN).
+    const dubbed = at.toUpperCase().match(/^([A-Z]{2,3})[-_.]?(?:DUB|DUBBED|DUBBING)$/);
     if (dubbed) {
-      out.language = dubbed[1];
-      out.dubKind = "DUB";
-      return;
+      const code = LANG_ALIASES[dubbed[1]] || (LANG_TAGS.has(dubbed[1]) ? dubbed[1] : null);
+      if (code) {
+        const cur = out.language ? out.language.split("+").filter(Boolean) : [];
+        if (!cur.includes(code)) cur.push(code);
+        out.language = cur.join("+") || code;
+        out.dubKind = "DUB";
+        return;
+      }
     }
     if (DUB_MARKERS.has(up)) {
       // A bare "DUB"/"DUBBED"/"DUBBING" names the audio SOURCE, not a language,
@@ -1611,7 +1618,11 @@ export function parseReleaseTags(baseName: string, vendors?: readonly string[] |
     // still a bracketed claim, and the canonical form is always written
     // uppercase, so a re-parse round-trips either way.
     if (LANG_TAGS.has(up) && at.length <= 12 && (fromBracket || at === up)) {
-      out.language = up;
+      const code = LANG_ALIASES[up] || up;
+      if (DUB_MARKERS.has(code)) { out.dubKind = "DUB"; return; }
+      const cur = out.language ? out.language.split("+").filter(Boolean) : [];
+      if (!cur.includes(code)) cur.push(code);
+      out.language = cur.join("+") || code;
       return;
     }
     // A bare channel number ("7.1", "2.0") right after an audio token appends
