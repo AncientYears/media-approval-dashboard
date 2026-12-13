@@ -232,6 +232,84 @@ export async function runWorkspaceScripts(requestId: number, workspaceIndex: num
   };
 }
 
+export interface ScriptProgressEvent {
+  scriptId?: string;
+  label?: string;
+  message: string;
+  percent?: number;
+  /** Which artifact of a multi-artifact script, with `total`, so a bar can show
+   *  overall progress instead of resetting per archive. */
+  index?: number;
+  total?: number;
+  stage?: "scan" | "extract" | "remux" | "done";
+}
+
+/** Run the workspace's scripts and STREAM their progress. Unpacking a RAR set or
+ *  remuxing a disc takes minutes, and the tools print a percentage as they work;
+ *  the blocking variant can only answer at the very end. The final `done` event
+ *  carries the same per-script results, so the summary is unchanged. */
+export async function runWorkspaceScriptsStream(
+  requestId: number,
+  workspaceIndex: number,
+  opts?: { scripts?: string[]; onProgress?: (p: ScriptProgressEvent) => void; signal?: AbortSignal },
+): Promise<{
+  success: boolean;
+  results: { id: string; label: string; success: boolean; message: string; extracted?: string[]; created?: string[]; errors?: string[] }[];
+}> {
+  const resp = await fetch(`/api/requests/${requestId}/workspaces/${workspaceIndex}/run/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(opts?.scripts ? { scripts: opts.scripts } : {}),
+    signal: opts?.signal,
+  });
+  if (!resp.ok || !resp.body) {
+    // The route answers JSON (not SSE) for the refusals that happen before the
+    // stream starts: no workspace, no scripts selected, request missing.
+    let message = `Run failed (HTTP ${resp.status})`;
+    try {
+      const data = await resp.json();
+      if (data?.error) message = data.error;
+    } catch {}
+    throw new Error(message);
+  }
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let eventType = "";
+  let result: { success: boolean; results: any[] } | null = null;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() || "";
+    for (const line of lines) {
+      if (line.startsWith("event: ")) {
+        eventType = line.slice(7).trim();
+      } else if (line.startsWith("data: ")) {
+        const data = JSON.parse(line.slice(6));
+        if (eventType === "progress") {
+          opts?.onProgress?.({
+            scriptId: data.scriptId,
+            label: data.label,
+            message: data.message || "",
+            percent: typeof data.percent === "number" ? data.percent : undefined,
+            stage: data.stage,
+          });
+        } else if (eventType === "done") {
+          result = { success: !!data.success, results: data.results || [] };
+        } else if (eventType === "error") {
+          throw new Error(data.error || "Run failed");
+        }
+      } else if (line.trim() === "") {
+        eventType = "";
+      }
+    }
+  }
+  if (!result) throw new Error("Run ended without a result");
+  return result;
+}
+
 export async function previewNormalizeProcessed() {
   const response = await api.get(`/requests/normalize-processed/preview`);
   return response.data as {

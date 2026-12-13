@@ -2328,6 +2328,62 @@ body {
   border-color: var(--primary);
 }
 
+/* Run-scripts progress: extraction/remux takes minutes and the tool's own
+   percentage is the only honest signal, so the bar follows it (and falls back
+   to an indeterminate stripe while the tool is silent or between artifacts). */
+.ws-run-message {
+  flex: 1;
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.ws-run-progress {
+  margin-top: 6px;
+}
+
+.ws-run-bar {
+  position: relative;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.ws-run-fill {
+  height: 100%;
+  width: 0;
+  background: var(--primary);
+  transition: width 0.25s linear;
+}
+
+.ws-run-bar-indeterminate .ws-run-fill {
+  width: 35%;
+  animation: ws-run-slide 1.2s ease-in-out infinite;
+}
+
+@keyframes ws-run-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(320%);
+  }
+}
+
+.ws-run-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Script Dropdown */
 .script-dropdown {
   position: relative;

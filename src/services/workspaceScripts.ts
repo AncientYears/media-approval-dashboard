@@ -1,4 +1,4 @@
-import { execFile } from "child_process";
+import { execFile, spawn } from "child_process";
 import { promisify } from "util";
 import fs from "fs";
 import path from "path";
@@ -45,6 +45,84 @@ export interface ScriptRunResult {
   /** Blu-ray script: the MKV names it wrote into output/. */
   created?: string[];
   errors?: string[];
+}
+
+/**
+ * A progress line a script reports while it works. A 40 GB extraction or disc
+ * remux runs for minutes, and `execFile` reports nothing until it exits, so the
+ * UI could only ever show a spinner. These are the TOOL's own lines — 7z,
+ * unrar and mkvmerge all print a percentage as they go — never an estimate of
+ * ours, so a bar that moves is a bar that is telling the truth.
+ */
+export interface ScriptProgress {
+  scriptId: string;
+  label: string;
+  /** What is happening right now, in the tool's own words where possible. */
+  message: string;
+  /** 0–100, only when the tool itself printed one. */
+  percent?: number;
+  /** Which artifact of a multi-artifact script this is (1-based), with `total`
+   *  — so a bar can show overall progress instead of resetting per archive. */
+  index?: number;
+  total?: number;
+  /** Which part of the script emitted it. */
+  stage: "scan" | "extract" | "remux" | "done";
+}
+export type ScriptProgressSink = (p: ScriptProgress) => void;
+
+/** The percentage a tool printed (`45%`, `Progress: 45%`, ` 45 %`), if any. */
+function percentIn(line: string): number | undefined {
+  const m = line.match(/(?:^|\s)(\d{1,3})\s?%/);
+  if (!m) return undefined;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n >= 0 && n <= 100 ? n : undefined;
+}
+
+/** Kept from the tail of each stream: only the last two lines are used to
+ *  explain a failure, and a large extraction prints a line per file. */
+const OUTPUT_TAIL_CAP = 128 * 1024;
+
+/**
+ * Spawn a CLI tool and forward its output line by line while keeping a capped
+ * tail for error classification. `execFile` buffers everything until exit, which
+ * is exactly why a minutes-long extraction had no progress to show.
+ *
+ * Both streams are read: 7z writes progress to stdout, unrar to stdout, and
+ * mkvmerge to stderr. Progress is redrawn with `\r` (and 7z pads with
+ * backspaces), so the split is on either, and backspaces are stripped — without
+ * that a "line" arrives as `\b\b\b 45%` many times over.
+ */
+function runCommand(
+  cmd: string,
+  args: string[],
+  onLine?: (line: string) => void,
+): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    const take = (chunk: Buffer, into: "out" | "err") => {
+      const text = chunk.toString();
+      if (into === "out") stdout = (stdout + text).slice(-OUTPUT_TAIL_CAP);
+      else stderr = (stderr + text).slice(-OUTPUT_TAIL_CAP);
+      if (!onLine) return;
+      for (const raw of text.split(/[\r\n]+/)) {
+        const line = raw.replace(/[\b]/g, "").trim();
+        if (line) onLine(line);
+      }
+    };
+    child.stdout?.on("data", (c: Buffer) => take(c, "out"));
+    child.stderr?.on("data", (c: Buffer) => take(c, "err"));
+    child.on("error", (err) => reject(err));
+    child.on("close", (code) => {
+      if (code === 0) return resolve({ stdout, stderr });
+      const err: any = new Error(`${cmd} exited with code ${code}`);
+      err.stdout = stdout;
+      err.stderr = stderr;
+      err.code = code;
+      reject(err);
+    });
+  });
 }
 
 async function commandExists(cmd: string): Promise<boolean> {
@@ -168,7 +246,10 @@ function discLabel(discRoot: string, wsPath: string): string {
  * the summed duration of the playlist's play items — exactly the comparison
  * wanted — and an unreadable playlist is skipped rather than fatal.
  */
-async function pickMainPlaylist(discRoot: string): Promise<string | null> {
+async function pickMainPlaylist(
+  discRoot: string,
+  onEach?: (done: number, total: number, name: string) => void,
+): Promise<string | null> {
   const dir = path.join(discRoot, "BDMV", "PLAYLIST");
   let names: string[];
   try {
@@ -177,8 +258,12 @@ async function pickMainPlaylist(discRoot: string): Promise<string | null> {
     return null;
   }
   let best: { file: string; duration: number } | null = null;
-  for (const name of names) {
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
     const file = path.join(dir, name);
+    // A retail disc can hold 100+ playlists and each read is a process spawn on
+    // a spinning disc, so this phase is long enough to be worth reporting.
+    onEach?.(i + 1, names.length, name);
     try {
       const { stdout } = await execFileAsync("mkvmerge", ["-J", file], { maxBuffer: 32 * 1024 * 1024 });
       const info = JSON.parse(stdout);
@@ -211,12 +296,15 @@ function largestStream(discRoot: string): string | null {
   return best?.file ?? null;
 }
 
-async function runRemuxBluray(wsPath: string): Promise<ScriptRunResult> {
+async function runRemuxBluray(wsPath: string, onProgress?: ScriptProgressSink): Promise<ScriptRunResult> {
   const def = WORKSPACE_SCRIPTS.find((s) => s.id === "remux-bluray")!;
   const inputsDir = path.join(wsPath, "inputs");
   const outputDir = path.join(wsPath, "output");
   fs.mkdirSync(outputDir, { recursive: true });
+  const emit = (stage: ScriptProgress["stage"], message: string, percent?: number, index?: number, total?: number) =>
+    onProgress?.({ scriptId: def.id, label: def.label, message, percent, index, total, stage });
 
+  emit("scan", "Looking for a Blu-ray disc in inputs/…");
   const discs = findDiscRoots(inputsDir);
   if (discs.length === 0) {
     return {
@@ -226,6 +314,7 @@ async function runRemuxBluray(wsPath: string): Promise<ScriptRunResult> {
       message: "No Blu-ray disc found in inputs/ (expected a folder containing BDMV/STREAM)",
     };
   }
+  emit("scan", `Found ${discs.length} disc${discs.length !== 1 ? "s" : ""}`, 0);
 
   const hasMkvmerge = await commandExists("mkvmerge");
   const hasFfmpeg = await commandExists("ffmpeg");
@@ -240,26 +329,44 @@ async function runRemuxBluray(wsPath: string): Promise<ScriptRunResult> {
 
   const created: string[] = [];
   const errors: string[] = [];
-  for (const disc of discs) {
+  for (let i = 0; i < discs.length; i++) {
+    const disc = discs[i];
     const label = discLabel(disc, wsPath);
     let dest = path.join(outputDir, `${label}.mkv`);
     for (let n = 2; fs.existsSync(dest); n++) dest = path.join(outputDir, `${label} (${n}).mkv`);
     try {
+      emit("remux", `${i + 1}/${discs.length} · reading playlists of ${label}…`, 0, i + 1, discs.length);
       if (hasMkvmerge) {
-        const source = (await pickMainPlaylist(disc)) ?? largestStream(disc);
+        const source = (await pickMainPlaylist(disc, (done, total, name) =>
+          emit("scan", `${i + 1}/${discs.length} · reading playlist ${done}/${total} (${name})…`, undefined, i + 1, discs.length),
+        )) ?? largestStream(disc);
         if (!source) throw new Error("no PLAYLIST/.mpls or STREAM/.m2ts found");
-        await execFileAsync("mkvmerge", ["-o", dest, "--title", label, source], { maxBuffer: 64 * 1024 * 1024 });
+        const sourceName = path.basename(source);
+        emit("remux", `${i + 1}/${discs.length} · remuxing ${sourceName} → ${path.basename(dest)}`, 0, i + 1, discs.length);
+        // mkvmerge reports `Progress: 45%` on stderr as it copies.
+        await runCommand("mkvmerge", ["-o", dest, "--title", label, source], (line) => {
+          const pct = percentIn(line);
+          if (pct !== undefined) {
+            emit("remux", `${i + 1}/${discs.length} · ${sourceName} → ${path.basename(dest)}`, pct, i + 1, discs.length);
+          }
+        });
       } else {
         const source = largestStream(disc);
         if (!source) throw new Error("no STREAM/.m2ts found");
-        await execFileAsync(
+        emit("remux", `${i + 1}/${discs.length} · remuxing ${path.basename(source)} with ffmpeg…`, 0, i + 1, discs.length);
+        await runCommand(
           "ffmpeg",
           ["-i", source, "-map", "0", "-c", "copy", "-map_chapters", "-1", "-y", dest],
-          { maxBuffer: 64 * 1024 * 1024 },
+          (line) => {
+            // ffmpeg prints `time=00:12:34.56`; nothing reports a percentage.
+            const t = line.match(/time=(\d+:\d+:\d+\.\d+)/);
+            if (t) emit("remux", `${i + 1}/${discs.length} · ffmpeg at ${t[1].split(".")[0]}`, undefined, i + 1, discs.length);
+          },
         );
       }
       if (!fs.existsSync(dest) || fs.statSync(dest).size === 0) throw new Error("remux produced no output");
       created.push(path.basename(dest));
+      emit("remux", `${i + 1}/${discs.length} · wrote ${path.basename(dest)}`, 100, i + 1, discs.length);
     } catch (err: any) {
       const raw = `${err?.stderr || ""}\n${err?.stdout || ""}\n${err?.message || err}`.trim();
       const lc = raw.toLowerCase();
@@ -288,12 +395,15 @@ async function runRemuxBluray(wsPath: string): Promise<ScriptRunResult> {
   };
 }
 
-async function runExtractArchives(wsPath: string): Promise<ScriptRunResult> {
+async function runExtractArchives(wsPath: string, onProgress?: ScriptProgressSink): Promise<ScriptRunResult> {
   const def = WORKSPACE_SCRIPTS.find((s) => s.id === "extract-archives")!;
   const inputsDir = path.join(wsPath, "inputs");
   const outputDir = path.join(wsPath, "output");
   fs.mkdirSync(outputDir, { recursive: true });
+  const emit = (stage: ScriptProgress["stage"], message: string, percent?: number, index?: number, total?: number) =>
+    onProgress?.({ scriptId: def.id, label: def.label, message, percent, index, total, stage });
 
+  emit("scan", "Looking for archive volumes in inputs/…");
   const files = listFilesRecursive(inputsDir);
   const firstParts = files.filter((f) => isFirstArchivePart(path.basename(f)));
   if (firstParts.length === 0) {
@@ -309,19 +419,31 @@ async function runExtractArchives(wsPath: string): Promise<ScriptRunResult> {
       message: "No extraction tool found — install 7z/p7zip or unrar on the server",
     };
   }
+  emit("scan", `${firstParts.length} archive set${firstParts.length !== 1 ? "s" : ""} to extract with ${extractor.tool}`, 0);
 
   const extracted: string[] = [];
   const errors: string[] = [];
-  for (const part of firstParts) {
+  for (let i = 0; i < firstParts.length; i++) {
+    const part = firstParts[i];
     const base = path.basename(part);
+    const label = `${i + 1}/${firstParts.length} · ${base}`;
+    emit("extract", `${label} — extracting…`, 0, i + 1, firstParts.length);
+    // Both tools print their own percentage as they unpack; that is the only
+    // honest measure of progress a 40 GB set can offer.
+    const onLine = (line: string) => {
+      const pct = percentIn(line);
+      if (pct !== undefined) emit("extract", `${label} — extracting…`, pct, i + 1, firstParts.length);
+    };
     try {
       if (extractor.kind === "7z") {
-        await execFileAsync(extractor.tool, ["x", "-y", `-o${outputDir}`, part], { maxBuffer: 128 * 1024 * 1024 });
+        // -bsp1 keeps the progress stream on stdout when it is not a terminal.
+        await runCommand(extractor.tool, ["x", "-y", "-bsp1", `-o${outputDir}`, part], onLine);
       } else {
         // unrar x writes into the given directory (trailing separator required).
-        await execFileAsync(extractor.tool, ["x", "-o+", part, outputDir + path.sep], { maxBuffer: 128 * 1024 * 1024 });
+        await runCommand(extractor.tool, ["x", "-o+", part, outputDir + path.sep], onLine);
       }
       extracted.push(base);
+      emit("extract", `${label} — done`, 100, i + 1, firstParts.length);
     } catch (err: any) {
       const raw = `${err?.stderr || ""}\n${err?.stdout || ""}`.trim() || String(err?.message || err);
       const lc = raw.toLowerCase();
@@ -334,6 +456,7 @@ async function runExtractArchives(wsPath: string): Promise<ScriptRunResult> {
         reason = raw.split("\n").slice(-3).join(" ").slice(0, 300);
       }
       errors.push(`${base}: ${reason}`);
+      emit("extract", `${label} — FAILED: ${reason}`);
     }
   }
 
@@ -353,22 +476,41 @@ async function runExtractArchives(wsPath: string): Promise<ScriptRunResult> {
   };
 }
 
-/** Run the named scripts against a workspace, in order, returning per-script results. */
-export async function runWorkspaceScripts(scriptIds: string[], wsPath: string): Promise<ScriptRunResult[]> {
+/** Run the named scripts against a workspace, in order, returning per-script
+ *  results. `onProgress` receives the tools' own output lines so a long run can
+ *  be watched instead of guessed at. */
+export async function runWorkspaceScripts(
+  scriptIds: string[],
+  wsPath: string,
+  onProgress?: ScriptProgressSink,
+): Promise<ScriptRunResult[]> {
   const results: ScriptRunResult[] = [];
-  for (const id of scriptIds) {
+  for (let i = 0; i < scriptIds.length; i++) {
+    const id = scriptIds[i];
     const def = WORKSPACE_SCRIPTS.find((s) => s.id === id);
     if (!def) {
       results.push({ id, label: id, success: false, message: "Unknown script" });
       continue;
     }
     if (id === "extract-archives") {
-      results.push(await runExtractArchives(wsPath));
+      results.push(await runExtractArchives(wsPath, onProgress));
     } else if (id === "remux-bluray") {
-      results.push(await runRemuxBluray(wsPath));
+      results.push(await runRemuxBluray(wsPath, onProgress));
     } else {
       results.push({ id, label: def.label, success: false, message: "Script not implemented" });
     }
+    const last = results[results.length - 1];
+    // Only the FINAL script may report 100%: a run can stack extract + remux,
+    // and claiming completion half-way would take the bar to the end and then
+    // snap back when the next script starts.
+    const isLast = i === scriptIds.length - 1;
+    onProgress?.({
+      scriptId: last.id,
+      label: last.label,
+      message: last.message,
+      percent: last.success && isLast ? 100 : undefined,
+      stage: "done",
+    });
   }
   return results;
 }

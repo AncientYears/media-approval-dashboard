@@ -870,6 +870,30 @@ async function matchedRequestForDownloadEntry(
   return matched ? { id: matched.id, title: matched.title, season: matched.season ?? null } : null;
 }
 
+// Resolve what a workspace script run targets: the workspace itself and the
+// scripts it should run. Shared by the blocking run route and its streamed
+// twin, so the two can never disagree about which selection is authoritative
+// (an explicit body override is persisted, exactly as the manager's dropdown
+// expects) or about what "no scripts selected" means.
+function resolveWorkspaceRun(
+  db: Database,
+  id: string | number,
+  index: string | number,
+  body: any,
+):
+  | { ok: true; ws: ReturnType<typeof listWorkspaces>[number]; scripts: string[] }
+  | { ok: false; status: number; error: string } {
+  const request = db.prepare("SELECT * FROM media_requests WHERE id = ?").get(Number(id)) as any;
+  if (!request) return { ok: false, status: 404, error: "Request not found" };
+  const ws = listWorkspaces(request.id, request.title).find((w) => w.index === Number(index));
+  if (!ws) return { ok: false, status: 404, error: "Workspace not found" };
+  const requested = Array.isArray(body?.scripts) ? (body.scripts as string[]) : null;
+  if (requested) writeWorkspaceMetadata(ws.path, { scripts: requested } as any);
+  const scripts = requested || ws.metadata?.scripts || [];
+  if (scripts.length === 0) return { ok: false, status: 400, error: "No scripts selected for this workspace" };
+  return { ok: true, ws, scripts };
+}
+
 // Link a torrent (already in qBittorrent) to the best-matching request by
 // creating a release_candidate + approval_history row, so the torrent panel and
 // version counts pick it up. Returns the linked request, or null when no match.
@@ -13100,28 +13124,77 @@ const type = request.type === "series" ? "series" : "movie";
   // are used. Nothing outside the workspace is ever touched.
   router.post("/:id/workspaces/:index/run", async (req: Request, res: Response) => {
     try {
-      const { id, index } = req.params;
-      const request = db.prepare("SELECT * FROM media_requests WHERE id = ?").get(id) as any;
-      if (!request) return res.status(404).json({ error: "Request not found" });
-
-      const workspaces = listWorkspaces(request.id, request.title);
-      const ws = workspaces.find((w) => w.index === Number(index));
-      if (!ws) return res.status(404).json({ error: "Workspace not found" });
-
-      const requested = Array.isArray(req.body?.scripts) ? (req.body.scripts as string[]) : null;
-      if (requested) {
-        writeWorkspaceMetadata(ws.path, { scripts: requested } as any);
-      }
-      const scripts = requested || ws.metadata?.scripts || [];
-      if (scripts.length === 0) {
-        return res.status(400).json({ error: "No scripts selected for this workspace" });
-      }
-
+      const target = resolveWorkspaceRun(db, req.params.id, req.params.index, req.body);
+      if (!target.ok) return res.status(target.status).json({ error: target.error });
+      const { ws, scripts } = target;
       const results = await runWorkspaceScripts(scripts, ws.path);
       console.log(`[Workspace] Ran ${scripts.length} script(s) on ${ws.dirName}`);
       res.json({ success: results.every((r) => r.success), results });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
+    }
+  });
+
+  // POST /api/requests/:id/workspaces/:index/run/stream - the same run, but
+  // STREAMED. Unpacking a 40 GB RAR set or remuxing a disc takes minutes and
+  // the blocking route answers only once at the very end, so the button could
+  // do nothing but say "Running…". The tools themselves print a percentage as
+  // they work (7z, unrar, mkvmerge), and those lines are forwarded as they
+  // arrive; `done` carries the same per-script results, so the manager's
+  // summary is unchanged.
+  router.post("/:id/workspaces/:index/run/stream", async (req: Request, res: Response) => {
+    const target = resolveWorkspaceRun(db, req.params.id, req.params.index, req.body);
+    if (!target.ok) return res.status(target.status).json({ error: target.error });
+    const { ws, scripts } = target;
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "close");
+    res.flushHeaders();
+    const send = (eventType: string, data: any) => {
+      res.write(`event: ${eventType}\n`);
+      res.write(`data: ${JSON.stringify(data)}\n\n`);
+    };
+
+    // A closed client must not make the run fail: the scripts keep going and
+    // their outputs still land in output/, so the only thing lost is the feed.
+    // Watch the RESPONSE, not the request — an IncomingMessage emits `close`
+    // as soon as its body has been consumed, which for a POST with a JSON body
+    // happens before the first line is sent.
+    let closed = false;
+    res.on("close", () => {
+      closed = true;
+    });
+    // SSH port-forwarding, reverse proxies and phone networks all drop an idle
+    // stream; a comment line costs nothing and is ignored by the SSE parser.
+    const keepAlive = setInterval(() => {
+      if (!closed) {
+        try {
+          res.write(`: keep-alive\n\n`);
+        } catch {}
+      }
+    }, 15000);
+
+    try {
+      send("progress", { message: "Starting…", stage: "scan" });
+      const results = await runWorkspaceScripts(scripts, ws.path, (p) => {
+        if (!closed) send("progress", p);
+      });
+      console.log(`[Workspace] Ran ${scripts.length} script(s) on ${ws.dirName} (streamed)`);
+      if (!closed) {
+        send("done", { success: results.every((r) => r.success), results });
+        res.end();
+      }
+    } catch (error: any) {
+      console.error("[Workspace] Script run failed:", error);
+      if (!closed) {
+        try {
+          send("error", { error: error.message });
+          res.end();
+        } catch {}
+      }
+    } finally {
+      clearInterval(keepAlive);
     }
   });
 

@@ -536,8 +536,27 @@ why extraction is a script and not a TorrentPanel button.
   `ScriptDropdown` caches them per session.
 - Run: `POST /api/requests/:id/workspaces/:index/run` (optional `{scripts}` body
   overrides the stored selection, which is then persisted). Returns per-script
-  results. The "Run scripts" button in `WorkspaceManagerModal` calls it and
-  shows success/failure per script.
+  results. Both routes share `resolveWorkspaceRun` (`requests.ts`) for that
+  lookup, so they can never disagree about which selection is authoritative or
+  what "no scripts selected" means.
+- **The UI uses the STREAMED twin, `POST .../run/stream`** (SSE: `progress`
+  events, then `done` with the same per-script results; `error` on failure).
+  A 40 GB extraction or a disc remux runs for minutes and the blocking route
+  answers only at the very end, so the button could do nothing but say
+  "Running…". The percentages forwarded are the TOOLS' OWN — 7z/unrar/mkvmerge
+  print them as they work (`runCommand` spawns the tool and reads stdout+stderr
+  line by line; `-bsp1` keeps 7z's progress on stdout when it is not a
+  terminal) — never an estimate of ours, and a silent stretch simply shows the
+  indeterminate bar plus the ticking elapsed clock. Events carry
+  `index`/`total` for multi-artifact scripts so the bar shows OVERALL progress
+  instead of resetting per archive, and only the FINAL script can report
+  `stage: "done"` at 100% (a stacked extract + remux would otherwise hit the
+  end half-way and snap back).
+- **Closing the modal aborts only the FEED, never the run.** The server keeps
+  working and its outputs still land in `output/`; the frontend suppresses the
+  resulting `AbortError` rather than reporting a failure that did not happen,
+  and the SSE route stops writing (and stops its 15 s keep-alive comment) once
+  the response closes.
 - **`extract-archives`**: feeds each FIRST archive part to `7z x` (preferred —
   handles rar/7z/zip in one tool) or `unrar x` (fallback), writing into
   `output/`. First-part detection (`isFirstArchivePart`) accepts `.rar` (old
@@ -1129,7 +1148,7 @@ TMDB's default aired order numbers the same episodes differently.
 | `src/services/qbittorrent.ts` | qBittorrent Web API v2 (torrents, auth) |
 | `src/services/scoring.ts` | Release scoring engine |
 | `src/services/processor.ts` | Hardlink processing (mkvmerge/ffmpeg), workspace management |
-| `src/services/workspaceScripts.ts` | Built-in workspace scripts (`WORKSPACE_SCRIPTS`): `extract-archives` unpacks split-RAR/7z/zip from inputs/ into output/ via 7z/unrar; `runWorkspaceScripts()` is the runner. List exposed at `GET /api/requests/workspace-scripts`, run at `POST /:id/workspaces/:index/run` |
+| `src/services/workspaceScripts.ts` | Built-in workspace scripts (`WORKSPACE_SCRIPTS`): `extract-archives` unpacks split-RAR/7z/zip from inputs/ into output/ via 7z/unrar; `runWorkspaceScripts()` is the runner, and it reports the TOOLS' own progress through an `onProgress` sink (spawn-based `runCommand`, so a minutes-long run can be watched). List exposed at `GET /api/requests/workspace-scripts`, run at `POST /:id/workspaces/:index/run` (blocking) or `.../run/stream` (SSE, what the UI uses) |
 | `src/services/libraryImport.ts` | Arr-free library reconcile: plans/creates COMPLETED `media_requests` keyed by `library_key`, inode-links library files to their processed counterparts. Dry run unless `apply: true` (endpoint `POST /api/requests/import-library/native`) |
 | `src/services/identity.ts` | Identity layer (P0): `media_files` registration keyed by `(dev, inode)`, inode lookups (`identifyByPath`, `identifySeasonFolderFiles`), `registerVideoTree` on write paths, `autodetectIdentity` for adopt/import (title+season matched against `media_requests`), `deriveIdentityFromFilename` (S0X → unnumbered special) |
 | `src/config/naming.ts` | Naming kernel (P1 + P1b): token templates + `loadNamingConf`/`saveNamingConf` (Settings → Naming Templates), `parseReleaseTags` (language/source/res/audio/HDR/video/group, `+`-joined language enumerations, channel-number + multi-word bracket merging, `[Unknown]` placeholder → dropped, never a group), `assembleCanonicalTags` (probe-over-title merge; probe language enumerates 2+ foreign streams in track order, dub only when exactly one), `inheritReleaseFacts` (fills source/group/edition gaps from a same-inode twin's name — never overriding, never inheriting probe facts), canonical dir + file builders, `uniqueDestPath` collision suffixes, `sanitizeSegment`. `xvid`/`divx`/`mpeg-4` are MPEG-4 Part 2 (`videoFamilyOf`), so a title-branded label is kept instead of being flattened to the probe's generic `Xvid` — which used to render `[Xvid][Xvid]`. **Encode-quality modifiers** (`Proper`, `Repack`, `Rerip`, `Reencode`/`Reenc`) are held in `ReleaseTags.qualityMods` and rendered *inside* the source-resolution bracket (`[Remux-2160p Proper]`), because that is where groups write them: they claim the encode was fixed, which is a property of the resolution group, so isolating them in their own bracket mis-ranks them as an unrelated edition. They are name-only, so they are inherited from a same-inode twin — but as a *set*, not per item, since a repack is not a proper release and a name that states its own keeps it whole (`[Proper Repack]` is never synthesized). With no resolution anywhere the modifier is dropped rather than orphaned as a bare `[Proper]`. **Streaming providers** (`NF`, `AMZN`, `DSNP`, `ATVP`, `HMAX`, `PCOK`, `STARZ`, `HULU`, `iP` — `PROVIDERS`) are held in `ReleaseTags.provider` and rendered inside the source bracket *after* the resolution (`[WEBDL-2160p NF]`), the way modifiers ride it: the service says where the WEB-DL was ripped from, so a separate bracket scans as an unrelated tag, and the source bracket is the part Radarr/Sonarr keep intact. They are name-only (nothing probes them), so they inherit from a same-inode twin like the group. Matching is case-SENSITIVE and full-token — groups write these all-caps, and a lowercase `nf` is title text; **`iP` is the one mixed-case entry** (ITV Player, written in exactly that case by the UK TV releases) and is safe for the same reason matching is case-sensitive, while all-caps **`MAX` stays omitted** as an ordinary word and given name |
@@ -1460,6 +1479,8 @@ SEERR_API_KEY=
 - [ ] Workspace cleaned up after processing completes
 - [ ] Workspace "Complete & Import" places series outputs under the canonical `<Show>/<Sxx>/` tree (filenames kept) and stores PROCESSED-root-relative `processed_files` paths
 - [ ] Workspace scripts: definitions come from `GET /api/requests/workspace-scripts`; selection persists in `metadata.scripts`; "Run scripts" runs them (inputs/ → output/) via `POST /:id/workspaces/:index/run`
+- [ ] "Run scripts" streams: `POST .../run/stream` forwards the tools' OWN percentage lines (7z `-bsp1`/unrar/mkvmerge), the bar shows OVERALL progress across multiple artifacts (`index`/`total`), only the final script reports `done` at 100%, and a silent stretch shows the indeterminate bar beside a ticking `m:ss` instead of looking hung
+- [ ] Closing the workspace manager mid-run aborts only the feed: the server keeps extracting/remuxing, its outputs still land in `output/`, and the `AbortError` never renders as "Run failed"
 - [ ] `extract-archives` accepts only first volumes (`.rar`/`.part1.rar`/`.7z.001`/`.7z`/`.zip`/`.001`), rejects continuations (`.r00`/`.part2.rar`), collapses a lone wrapper folder, and reports password-protected / missing-volume / no-tool errors clearly
 - [ ] `remux-bluray` finds the disc root under `inputs/`, remuxes the LONGEST `.mpls` playlist with mkvmerge (chapters + seamless branching), falls back to the largest `.m2ts` via `ffmpeg -map 0 -c copy`, names the output after the disc folder, and reports "no BDMV structure" / "no remux tool installed" / encrypted-disc (AACS/BD+) clearly
 - [ ] A Blu-ray disc orphan is REFUSED by "Move to Processed" (the folder would be invisible and unplayable) and offered "To workspace", which hardlinks it into `inputs/` with `remux-bluray` pre-attached and opens the workspace manager

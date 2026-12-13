@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from "react";
-import { fetchWorkspaces, updateWorkspaceMetadata, completeWorkspace, deleteWorkspaceFile, deleteWorkspace, runWorkspaceScripts } from "../api";
+import { fetchWorkspaces, updateWorkspaceMetadata, completeWorkspace, deleteWorkspaceFile, deleteWorkspace, runWorkspaceScriptsStream } from "../api";
 import ScriptDropdown from "./ScriptDropdown";
 
 function formatBytes(bytes: number) {
@@ -23,7 +23,27 @@ export default function WorkspaceManagerModal({ open, requestId, workspaceIndex,
   const [editValue, setEditValue] = useState("");
   const [running, setRunning] = useState(false);
   const [runResults, setRunResults] = useState<any[] | null>(null);
+  /** The tools' own progress while a script runs: extraction/remux takes minutes
+   *  and used to show nothing but a disabled button. */
+  const [progress, setProgress] = useState<{ message: string; percent?: number; index?: number; total?: number; stage?: string } | null>(null);
+  const [elapsed, setElapsed] = useState(0);
   const editRef = useRef<HTMLInputElement>(null);
+  /** Closing the modal aborts only the FEED. The server keeps extracting —
+   *  its outputs still land in output/ — so this must never look like a cancel. */
+  const runAbort = useRef<AbortController | null>(null);
+
+  useEffect(() => () => runAbort.current?.abort(), []);
+
+  // A ticking clock, because "Running…" with no numbers is indistinguishable
+  // from a hang when the tool is silent for a stretch (a 40 GB 7z pass prints
+  // its percentage only as it advances).
+  useEffect(() => {
+    if (!running) return;
+    const started = Date.now();
+    setElapsed(0);
+    const t = setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 500);
+    return () => clearInterval(t);
+  }, [running]);
 
   const load = () => {
     fetchWorkspaces(requestId).then((data) => {
@@ -45,10 +65,50 @@ export default function WorkspaceManagerModal({ open, requestId, workspaceIndex,
 
   const meta = ws.metadata || {};
 
+  // Overall percent across a multi-artifact script: the tools report progress
+  // for the artifact they are on, so a raw 0→100 per archive would reset the bar
+  // mid-run and read as a regression.
+  const overallPercent = (() => {
+    if (!progress) return undefined;
+    if (progress.stage === "done") return 100;
+    if (progress.percent == null) return undefined;
+    if (!progress.total) return progress.percent;
+    return Math.min(100, Math.round((((progress.index ?? 1) - 1) + progress.percent / 100) / progress.total * 100));
+  })();
+  const elapsedLabel = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, "0")}`;
+
   const refreshAndReload = () => {
     if (onRefresh) onRefresh();
     load();
   };
+
+  async function runScripts() {
+    setRunning(true);
+    setRunResults(null);
+    setProgress({ message: "Starting…" });
+    runAbort.current?.abort();
+    const controller = new AbortController();
+    runAbort.current = controller;
+    try {
+      const res = await runWorkspaceScriptsStream(requestId, ws.index, {
+        onProgress: (p) =>
+          setProgress({ message: p.message, percent: p.percent, index: p.index, total: p.total, stage: p.stage }),
+        signal: controller.signal,
+      });
+      setRunResults(res.results);
+    } catch (err: any) {
+      // An abort is the user closing the modal, not a failed run: the server
+      // keeps going and the outputs still land, so say nothing rather than
+      // report a failure that did not happen.
+      if (err?.name !== "AbortError") {
+        setRunResults([{ id: "error", label: "Run failed", success: false, message: err?.message || "Run failed" }]);
+      }
+    } finally {
+      setRunning(false);
+      setProgress(null);
+      refreshAndReload();
+    }
+  }
 
   return (
     <div className="modal-overlay" onClick={onClose}>
@@ -115,23 +175,33 @@ export default function WorkspaceManagerModal({ open, requestId, workspaceIndex,
               className={`btn btn-tiny ${(meta.scripts || []).length > 0 && !running ? "btn-secondary" : "btn-secondary btn-disabled"}`}
               disabled={(meta.scripts || []).length === 0 || running}
               title={(meta.scripts || []).length === 0 ? "Select a script first" : "Run selected scripts on inputs/"}
-              onClick={async () => {
-                setRunning(true);
-                setRunResults(null);
-                try {
-                  const data = await runWorkspaceScripts(requestId, ws.index);
-                  setRunResults(data.results || []);
-                } catch (err: any) {
-                  setRunResults([{ id: "error", label: "Run failed", success: false, message: err?.response?.data?.error || err.message }]);
-                } finally {
-                  setRunning(false);
-                  refreshAndReload();
-                }
-              }}
+              onClick={runScripts}
             >
-              {running ? "Running…" : "Run scripts"}
+              {running ? `Running… ${elapsedLabel}` : "Run scripts"}
             </button>
+            {running && progress?.message && (
+              <span className="ws-run-message" title={progress.message}>
+                {progress.message}
+              </span>
+            )}
           </div>
+          {running && (
+            <div className="ws-run-progress">
+              <div
+                className={`ws-run-bar${overallPercent == null ? " ws-run-bar-indeterminate" : ""}`}
+                role="progressbar"
+                aria-valuenow={overallPercent}
+                aria-valuemin={0}
+                aria-valuemax={100}
+              >
+                <div className="ws-run-fill" style={overallPercent == null ? undefined : { width: `${overallPercent}%` }} />
+              </div>
+              <div className="ws-run-meta">
+                <span>{overallPercent == null ? "working…" : `${overallPercent}%`}</span>
+                <span>{elapsedLabel}</span>
+              </div>
+            </div>
+          )}
           {runResults && (
             <div className="ws-manager-section" style={{ marginTop: 6 }}>
               {runResults.map((r: any, i: number) => (
