@@ -1,4 +1,4 @@
-import { useEffect, useState, Fragment } from "react";
+﻿import { useEffect, useState, Fragment } from "react";
 import { useParams, useNavigate, useLocation } from "react-router-dom";
 import { fetchReleases, approveRelease, fetchTorrentStatuses, moveToProcessed, moveToWorkspace, moveToLibrary, removeFromLibrary, pauseTorrent, resumeTorrent, destroyRelease, fetchMoveStatus, fetchRequestProcessed, deleteProcessedFile, processedToWorkspace, fetchWorkspaces, scanProcessedDir, associateProcessedFiles, setFranchiseLanguage, getEpisodeOrders, setFranchiseEpisodeOrder, fixMovieIdentity, retitleMovie, getIdentityCandidates, LANGUAGES } from "../api";
 import { useToast } from "../components/Toast";
@@ -174,7 +174,7 @@ function Breakdown({ r, profile }: { r: any; profile: ScoreProfile }) {
 
 /** A definite problem with this movie's identity, for the button's tooltip. Only
  *  flags what is unambiguously broken (a `:0` year from a failed slug lookup, or
- *  a key that does not parse) — a well-formed key built from a mangled title
+ *  a key that does not parse) â€” a well-formed key built from a mangled title
  *  (`movie:hobbit:2012`) is just as wrong, but nothing local can tell, so the key
  *  is displayed verbatim instead of guessed at. */
 function identityKeyIssue(libraryKey?: string | null): string | null {
@@ -198,11 +198,11 @@ export default function RequestDetail() {
   const [sortBy, setSortBy] = useState<SortKey>("app_score");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
   const [filterQuality, setFilterQuality] = useState<FilterQuality>("ALL");
-  // TMDB language for the canonical title — a movie carries the same per-library_key
+  // TMDB language for the canonical title â€” a movie carries the same per-library_key
   // preference a franchise does, it just had no control of its own.
   const [language, setLanguage] = useState<string>("");
   // Episode-order options for a native series request (the show's per-library_key
-  // preference). Only loaded for series with a key — the endpoint 400s otherwise.
+  // preference). Only loaded for series with a key â€” the endpoint 400s otherwise.
   const [orderGroups, setOrderGroups] = useState<any[]>([]);
   const [order, setOrder] = useState<string | null>(null);
   const [filterIndexer, setFilterIndexer] = useState("ALL");
@@ -221,7 +221,7 @@ export default function RequestDetail() {
   const [preprocessingMap, setPreprocessingMap] = useState<Record<number, boolean>>({});
   const [processedFiles, setProcessedFiles] = useState<{ name: string; size: number; isDir: boolean; inLibrary: boolean; libraryPath: string }[]>([]);
   const [processedDir, setProcessedDir] = useState<string>("");
-  // One entry per file in flight — a move to the library is slow, and a single
+  // One entry per file in flight â€” a move to the library is slow, and a single
   // string meant clicking a second row cleared the first row's spinner while its
   // move was still running.
   const [movingProcessed, setMovingProcessed] = useState<Set<string>>(new Set());
@@ -271,7 +271,7 @@ export default function RequestDetail() {
           setOrderGroups(od?.groups || []);
           setOrder(od?.current || null);
         } catch {
-          // A failed listing just hides the selector — the order in force (if
+          // A failed listing just hides the selector â€” the order in force (if
           // any) keeps applying server-side.
           setOrderGroups([]);
           setOrder(null);
@@ -337,6 +337,29 @@ export default function RequestDetail() {
     return () => clearInterval(interval);
   }, [id, hasAnyTorrent]);
 
+  const refreshProcessedAndWorkspaces = async () => {
+    try {
+      const pData = await fetchRequestProcessed(Number(id));
+      setProcessedFiles(pData.files || []);
+      setProcessedDir(pData.processedDir || "");
+      const wData = await fetchWorkspaces(Number(id));
+      setProcWorkspaces(wData.workspaces || []);
+    } catch {}
+  };
+
+  // A workspace can also be managed from the navbar dropdown, which is mounted
+  // outside the routes and owns no page state — so the page listens for its
+  // "something changed" signal rather than the modal reaching into it.
+  useEffect(() => {
+    const onWorkspaceChanged = () => {
+      refreshProcessedAndWorkspaces();
+      refreshMoveStatus();
+    };
+    window.addEventListener("workspace-changed", onWorkspaceChanged);
+    return () => window.removeEventListener("workspace-changed", onWorkspaceChanged);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+
   const handleLanguage = async (value: string) => {
     const prev = language;
     setLanguage(value);
@@ -367,7 +390,7 @@ export default function RequestDetail() {
     try {
       const res = await fixMovieIdentity(Number(id));
       if (res.fixed) {
-        toast(`Identity fixed: ${res.old_key} → ${res.new_key}`, "success");
+        toast(`Identity fixed: ${res.old_key} â†’ ${res.new_key}`, "success");
         loadData();
       } else if (res.ambiguous) {
         // Several films match, or TMDB's best match contradicts a year this
@@ -390,7 +413,7 @@ export default function RequestDetail() {
       const res = await getIdentityCandidates(Number(id), term);
       setIdentitySearch(term || "");
       setIdentityPicker({
-        reason: `Current identity: ${res.current_key || "(none)"} — searched "${term || res.query || ""}"`,
+        reason: `Current identity: ${res.current_key || "(none)"} â€” searched "${term || res.query || ""}"`,
         candidates: res.candidates || [],
       });
     } catch (e: any) {
@@ -470,7 +493,7 @@ export default function RequestDetail() {
             if (eventType === "progress") {
               setSearchProgress(data.message);
             } else if (eventType === "done") {
-              setSearchProgress(`Done — ${data.releasesFound} release(s) found`);
+              setSearchProgress(`Done â€” ${data.releasesFound} release(s) found`);
               if (data.releasesFound > 0) toast(`Found ${data.releasesFound} release(s)`, "success");
               searchDone = true;
             } else if (eventType === "error") {
@@ -628,29 +651,6 @@ export default function RequestDetail() {
     setDeletingProcessed(null);
   };
 
-  const refreshProcessedAndWorkspaces = async () => {
-    try {
-      const pData = await fetchRequestProcessed(Number(id));
-      setProcessedFiles(pData.files || []);
-      setProcessedDir(pData.processedDir || "");
-      const wData = await fetchWorkspaces(Number(id));
-      setProcWorkspaces(wData.workspaces || []);
-    } catch {}
-  };
-
-  // A workspace can also be managed from the navbar dropdown, which is mounted
-  // outside the routes and owns no page state — so the page listens for its
-  // "something changed" signal rather than the modal reaching into it.
-  useEffect(() => {
-    const onWorkspaceChanged = () => {
-      refreshProcessedAndWorkspaces();
-      refreshMoveStatus();
-    };
-    window.addEventListener("workspace-changed", onWorkspaceChanged);
-    return () => window.removeEventListener("workspace-changed", onWorkspaceChanged);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
-
   const handleScanProcessed = async () => {
     setScanning(true);
     try {
@@ -720,7 +720,7 @@ export default function RequestDetail() {
             <div className="modal-body" style={{ maxHeight: 460, overflowY: "auto" }}>
               <p style={{ margin: "0 0 10px", fontSize: 12, color: "var(--text-muted)" }}>
                 {identityPicker.reason}. Picking one rewrites this card's title and{" "}
-                <code>library_key</code> to that film — and its files stop being offered to sibling films
+                <code>library_key</code> to that film â€” and its files stop being offered to sibling films
                 that merely share a title.
               </p>
               {/* TMDB indexes a film under its ORIGINAL name, so a localized card
@@ -736,7 +736,7 @@ export default function RequestDetail() {
                 <input
                   value={identitySearch}
                   onChange={(e) => setIdentitySearch(e.target.value)}
-                  placeholder="Search TMDB by another name…"
+                  placeholder="Search TMDB by another nameâ€¦"
                   style={{
                     flex: 1,
                     padding: "6px 8px",
@@ -760,7 +760,7 @@ export default function RequestDetail() {
                     opacity: identitySearch.trim().length < 2 ? 0.5 : 1,
                   }}
                 >
-                  {searchingIdentity ? "Searching…" : "Search"}
+                  {searchingIdentity ? "Searchingâ€¦" : "Search"}
                 </button>
               </form>
               {identityPicker.candidates.length === 0 ? (
@@ -804,7 +804,7 @@ export default function RequestDetail() {
                         )}
                       </span>
                       <span style={{ fontSize: 12, color: "var(--text-muted)", flexShrink: 0 }}>
-                        {retitlingId === c.id ? "Re-attaching…" : c.year || "?"}
+                        {retitlingId === c.id ? "Re-attachingâ€¦" : c.year || "?"}
                       </span>
                     </button>
                   ))}
@@ -876,14 +876,14 @@ export default function RequestDetail() {
               {/* The identity itself, verbatim. A movie's `library_key` is what
                   Fix Names, the folder veto and the canonical filename all key
                   off, so it is worth reading rather than hiding behind a button
-                  that only appears when something is obviously broken — a key
+                  that only appears when something is obviously broken â€” a key
                   built from a mangled title (`movie:hobbit:2012`) is just as
                   wrong while looking perfectly well-formed. */}
               <code
                 title={
                   identityKeyIssue(request.library_key)
-                    ? `library_key — the identity every match keys off. Note: ${identityKeyIssue(request.library_key)}.`
-                    : "library_key — the identity every match keys off (Fix Names, folder veto, canonical filename)."
+                    ? `library_key â€” the identity every match keys off. Note: ${identityKeyIssue(request.library_key)}.`
+                    : "library_key â€” the identity every match keys off (Fix Names, folder veto, canonical filename)."
                 }
                 style={{
                   marginLeft: 8,
@@ -908,12 +908,12 @@ export default function RequestDetail() {
                 onClick={handleFixIdentity}
                 disabled={fixingIdentity}
               >
-                {fixingIdentity ? "Fixing…" : "Fix identity"}
+                {fixingIdentity ? "Fixingâ€¦" : "Fix identity"}
               </button>
               <button
                 className="btn btn-secondary btn-tiny"
                 style={{ marginLeft: 4 }}
-                title="Search TMDB for this movie and pick the right film by hand. Use this when the stored title is mangled even though the key looks fine (e.g. a card still titled 'Hobbit' after its key was repaired) — card matching reads the title, so only a retitle can fix it."
+                title="Search TMDB for this movie and pick the right film by hand. Use this when the stored title is mangled even though the key looks fine (e.g. a card still titled 'Hobbit' after its key was repaired) â€” card matching reads the title, so only a retitle can fix it."
                 onClick={() => handleOpenReattach()}
                 disabled={fixingIdentity}
               >
@@ -930,7 +930,7 @@ export default function RequestDetail() {
                 {LANGUAGES.map((l) => <option key={l} value={l}>{l}</option>)}
               </select>
               {/* Series requests reach this page too (a single season's card),
-                  and the order pick is per library_key — hiding it here meant a
+                  and the order pick is per library_key â€” hiding it here meant a
                   show with multiple numbering orders could only be re-ordered
                   from the franchise page. Hidden when the show has no groups
                   (same rule as NativeFranchise) or for movies/arr rows. */}
@@ -939,7 +939,7 @@ export default function RequestDetail() {
                   className="lang-select"
                   value={order || ""}
                   onChange={(e) => handleOrder(e.target.value)}
-                  title="Episode order (aired, production, DVD…) for this show — renumbers the episode grids under the picked order."
+                  title="Episode order (aired, production, DVDâ€¦) for this show â€” renumbers the episode grids under the picked order."
                   style={{ marginLeft: 8, fontSize: 12, padding: "2px 6px", borderRadius: 4, border: "1px solid #334155", background: "#0f172a", color: "#e2e8f0" }}
                 >
                   <option value="">Aired order (default)</option>
@@ -1110,7 +1110,7 @@ export default function RequestDetail() {
           <span className="release-count">{filtered.length}/{releases.length}</span>
           <div className="view-toggle">
             <button className={`vt-btn ${viewMode === "table" ? "active" : ""}`} onClick={() => setViewMode("table")} title="Table">=</button>
-            <button className={`vt-btn ${viewMode === "list" ? "active" : ""}`} onClick={() => setViewMode("list")} title="List">≡</button>
+            <button className={`vt-btn ${viewMode === "list" ? "active" : ""}`} onClick={() => setViewMode("list")} title="List">â‰¡</button>
           </div>
         </div>
       </div>
@@ -1147,7 +1147,7 @@ export default function RequestDetail() {
                     } : undefined}
                   >
                     {col.label}
-                    {col.key && sortBy === col.key && <span className="sort-arrow">{sortDir === "asc" ? " ▲" : " ▼"}</span>}
+                    {col.key && sortBy === col.key && <span className="sort-arrow">{sortDir === "asc" ? " â–²" : " â–¼"}</span>}
                   </th>
                 ))}
               </tr>
