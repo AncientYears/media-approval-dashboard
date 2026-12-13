@@ -68,23 +68,32 @@ export class QBittorrentService {
   }
 
   async login(): Promise<void> {
-    try {
-      const response = await this.client.post(
-        "/api/v2/auth/login",
-        `username=${encodeURIComponent(this.user)}&password=${encodeURIComponent(this.pass)}`,
-        { headers: { "Content-Type": "application/x-www-form-urlencoded" } }
-      );
-      const cookies = response.headers["set-cookie"];
-      this.cookie = extractSessionCookie(cookies);
-      if (!this.cookie) {
-        // No cookie is set when the client is on a WebUI auth-bypass subnet;
-        // those requests authenticate by IP and still succeed, so this is only a
-        // warning. A genuinely failed login is a non-2xx status and throws above.
-        console.warn("[qBittorrent] Login succeeded but no session cookie was returned");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await this.client.post(
+          "/api/v2/auth/login",
+          `username=${encodeURIComponent(this.user)}&password=${encodeURIComponent(this.pass)}`,
+          { headers: { "Content-Type": "application/x-www-form-urlencoded" } }
+        );
+        const cookies = response.headers["set-cookie"];
+        this.cookie = extractSessionCookie(cookies);
+        if (!this.cookie) {
+          // No cookie is set when the client is on a WebUI auth-bypass subnet;
+          // those requests authenticate by IP and still succeed, so this is only a
+          // warning. A genuinely failed login is a non-2xx status and throws above.
+          console.warn("[qBittorrent] Login succeeded but no session cookie was returned");
+        }
+        return;
+      } catch (error: any) {
+        if (attempt === 0 && this.isTransportError(error)) {
+          // qBittorrent may still be coming back after dropping the connection.
+          this.resetClient();
+          await new Promise((r) => setTimeout(r, 1000));
+          continue;
+        }
+        console.error("[qBittorrent] Login failed:", error);
+        throw error;
       }
-    } catch (error) {
-      console.error("[qBittorrent] Login failed:", error);
-      throw error;
     }
   }
 
