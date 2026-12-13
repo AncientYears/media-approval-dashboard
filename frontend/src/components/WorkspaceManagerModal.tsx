@@ -177,7 +177,7 @@ export default function WorkspaceManagerModal({ open, requestId, workspaceIndex,
               title={(meta.scripts || []).length === 0 ? "Select a script first" : "Run selected scripts on inputs/"}
               onClick={runScripts}
             >
-              {running ? `Running… ${elapsedLabel}` : "Run scripts"}
+              {running ? "Running…" : "Run scripts"}
             </button>
             {running && progress?.message && (
               <span className="ws-run-message" title={progress.message}>

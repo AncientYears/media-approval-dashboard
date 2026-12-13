@@ -646,6 +646,18 @@ function SeasonDetail({ season, franchise, initialSearch, onBack }: {
     } catch {}
   };
 
+  // The navbar dropdown can manage any workspace from any page; it announces a
+  // change instead of reaching into this component's fetches.
+  useEffect(() => {
+    const onWorkspaceChanged = () => {
+      refreshProcessedAndWorkspaces();
+      refreshMoveStatus();
+    };
+    window.addEventListener("workspace-changed", onWorkspaceChanged);
+    return () => window.removeEventListener("workspace-changed", onWorkspaceChanged);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [season.request_id]);
+
   const openProcWsPicker = async (fileName: string) => {
     setProcWsPickerFile(fileName);
     try {

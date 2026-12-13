@@ -1,11 +1,16 @@
 import { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { fetchActiveWorkspaces } from "../api";
+import WorkspaceManagerModal from "./WorkspaceManagerModal";
 
 export default function WorkspaceOverview() {
   const [open, setOpen] = useState(false);
   const [workspaces, setWorkspaces] = useState<any[]>([]);
   const [loading, setLoading] = useState(false);
+  // A row reopens the workspace right here: the navbar never unmounts on
+  // navigation, so this is the one place a running job is reachable from ANY
+  // page — including /native/:id, which has no workspace UI of its own.
+  const [manager, setManager] = useState<{ requestId: number; index: number } | null>(null);
   const navigate = useNavigate();
   const ref = useRef<HTMLDivElement>(null);
 
@@ -48,6 +53,7 @@ export default function WorkspaceOverview() {
                 <div
                   key={`${w.requestId}-${w.index}`}
                   className={`ws-overview-row ${isCompleted ? "ws-overview-row-completed" : ""}`}
+                  title="Open this workspace"
                   onClick={() => {
                     // A series workspace opens its franchise view: arr-linked
                     // groups key off sonarr_id, native groups off the request id
@@ -57,6 +63,7 @@ export default function WorkspaceOverview() {
                       ? (w.sonarrId ? `/managed/${w.sonarrId}` : `/native/${w.requestId}`)
                       : `/requests/${w.requestId}`;
                     navigate(target);
+                    setManager({ requestId: w.requestId, index: w.index });
                     setOpen(false);
                   }}
                 >
@@ -76,6 +83,18 @@ export default function WorkspaceOverview() {
           )}
         </div>
       )}
+      <WorkspaceManagerModal
+        open={manager !== null}
+        requestId={manager?.requestId ?? 0}
+        workspaceIndex={manager?.index ?? 0}
+        onClose={() => setManager(null)}
+        onRefresh={() => {
+          // The page underneath owns its own data (processed panel, torrent
+          // panel) and this modal is mounted in the navbar, so tell it a
+          // workspace changed instead of guessing at its fetch functions.
+          window.dispatchEvent(new Event("workspace-changed"));
+        }}
+      />
     </div>
   );
 }

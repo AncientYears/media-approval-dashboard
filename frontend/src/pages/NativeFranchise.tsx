@@ -39,6 +39,19 @@ export default function NativeFranchise() {
       .catch((e: any) => setError(e.message));
   };
 
+  // A workspace managed from the navbar dropdown lives outside this route, so
+  // it announces its changes; refresh the pills WITHOUT blanking the page
+  // (reloadFranchise clears `franchise`, which would flash the whole view).
+  useEffect(() => {
+    const onWorkspaceChanged = () => {
+      fetchNativeFranchise(Number(id))
+        .then((data) => setFranchise(data))
+        .catch(() => {});
+    };
+    window.addEventListener("workspace-changed", onWorkspaceChanged);
+    return () => window.removeEventListener("workspace-changed", onWorkspaceChanged);
+  }, [id]);
+
   /** Load this show's episode ORDER options. The pick is per franchise, but the
    *  endpoints take any season's request id, so the first row that has one is
    *  the seed (injected S00 rows have `request_id: null` and sort first). */

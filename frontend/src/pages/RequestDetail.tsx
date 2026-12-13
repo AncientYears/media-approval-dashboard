@@ -638,6 +638,19 @@ export default function RequestDetail() {
     } catch {}
   };
 
+  // A workspace can also be managed from the navbar dropdown, which is mounted
+  // outside the routes and owns no page state — so the page listens for its
+  // "something changed" signal rather than the modal reaching into it.
+  useEffect(() => {
+    const onWorkspaceChanged = () => {
+      refreshProcessedAndWorkspaces();
+      refreshMoveStatus();
+    };
+    window.addEventListener("workspace-changed", onWorkspaceChanged);
+    return () => window.removeEventListener("workspace-changed", onWorkspaceChanged);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id]);
+
   const handleScanProcessed = async () => {
     setScanning(true);
     try {
