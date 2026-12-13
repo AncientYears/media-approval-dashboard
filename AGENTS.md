@@ -528,8 +528,8 @@ the manager). They run **inputs/ → output/** and never touch `/download`
 why extraction is a script and not a TorrentPanel button.
 
 - Registry: `src/services/workspaceScripts.ts` — `WORKSPACE_SCRIPTS` holds the
-  definitions (`id`, `label`, `description`). Currently one: `extract-archives`
-  ("Extract archives").
+  definitions (`id`, `label`, `description`). Currently two: `extract-archives`
+  ("Extract archives") and `remux-bluray` ("Remux Blu-ray disc").
 - Selection is stored in the workspace's `metadata.json` as `scripts: string[]`
   (ids). The frontend reads the definitions from
   `GET /api/requests/workspace-scripts` (so the list lives in ONE place);
@@ -549,6 +549,28 @@ why extraction is a script and not a TorrentPanel button.
   Complete & Imported. Errors are classified "password-protected archive",
   "missing or incomplete archive volume(s)" or the extractor's own tail;
   "no tool installed" is reported when neither 7z nor unrar is on the server.
+- **`remux-bluray`**: turns a disc folder into ONE playable MKV. It finds the
+  disc root (`findDiscRoots` — the folder CONTAINING `BDMV/STREAM`, up to five
+  levels down, never descending into `BDMV`/`CERTIFICATE`), then goes through
+  the **longest `.mpls` playlist** (`mkvmerge -J` per playlist, summed duration),
+  which is the only way to keep chapters and to assemble a seamless-branching
+  feature from its several `STREAM/*.m2ts`. Fallback: the largest `.m2ts` via
+  `ffmpeg -map 0 -c copy` (`-map_chapters -1` — an m2ts has no chapters of its
+  own). Output name = the disc folder's own name (`output/<disc>.mkv`), or the
+  workspace title when `inputs/` IS the disc, with a ` (2)` suffix rather than
+  overwriting. `mkvmerge` is preferred, `ffmpeg` is the fallback, and "no remux
+  tool installed" / "no BDMV structure found" are reported as such. An
+  encrypted disc (AACS/BD+) is detected from the tool's output and reported,
+  because it CANNOT be remuxed as-is and needs decrypting first.
+- **Orphan → workspace**: `POST /api/requests/trackers/orphans/to-workspace`
+  (`{path, type}`) hardlinks an orphaned download entry into a workspace for the
+  request it belongs to and pre-attaches the script that makes it playable
+  (`archive → extract-archives`, `disc → remux-bluray`). The request is
+  re-resolved server-side (`matchedRequestForDownloadEntry`: identity inodes,
+  then title/season) — never taken from the client. Nothing in `/download` is
+  renamed or removed. The UI (`TrackerRecoveryModal` orphan row) then opens the
+  `WorkspaceManagerModal` for that job, so the next click is "Run scripts" and
+  then "Complete & Import".
 
 ### Key Principles
 - **Download is immutable**: never modify, never delete while seeding
@@ -1239,6 +1261,8 @@ SEERR_API_KEY=
 - **`POST /api/requests/normalize-processed/apply` (dry-run-previewed) relocates series strays into their canonical folder.** `GET /api/requests/normalize-processed/preview` returns the plan only; `POST .../apply {files, identities?}` carries out the ticked moves and the ticked identity fixes. `buildNormalizePlan` scans direct children of `PROCESSED_TV`, resolves each file's owner identity-first (`media_files` by inode), then `approval_history.processed_files`, then filename title-match, and proposes `PROCESSED_TV/<canonical show dir>/<Sxx>/<basename>`. Moves are `renameSync` + pre/post inode verification (a changed inode is rolled back) and the owner's `processed_files` entries are rewritten to the new PROCESSED-root-relative path. **A move is never auto-applied**: an identity-ONLY match whose filename does not match the owner's title is NOT offered as a move at all — moving it would drop it into the wrong show's folder — and is instead surfaced in the stale-identity section as a **clear** (see below), because a stale/mis-attributed row is exactly what the operator must eyeball (`Avatar`'s rogue `Dragons` row). Movies are untouched (they are flat in `PROCESSED_MOVIES` by design). UI: Dashboard toolbar → "Normalize Processed" (`NormalizeProcessedModal.tsx`).
 - **The Normalize preview also carries a "Stale identities" section — mis-attributed `media_files` rows, fixed only when you tick them.** A row is stale when its file's containing show folder belongs to a DIFFERENT request than the key the row claims (the `once upon a princess.mkv` special sitting in `sofia the first/s00/` but registered to Avatar — an *owned* key, so the boot-time unowned-row cleanup never touches it). `buildStaleIdentityItems` walks `PROCESSED_TV`+`MEDIA_TV`, maps `(dev,ino) → {path, showFolder, Sxx}` (processed wins for a shared inode), and for each series `media_files` row resolves the folder via `resolveSeriesFolderOwner` — deterministic (`[tvdbid-####]`) first, then a conservative title/slug match that returns null on ambiguity, so a mis-resolved folder is never trusted. Apply is server-recomputed (client sends only `{dev,inode}`) and inode-verified; a folder with a confident owner is **re-pointed** (`registerVideoTree` under the owner key/title, season from the Sxx dir), otherwise the row is **cleared** (`DELETE`). Clearing is deliberately hard-gated: only when the claimed request's own library folder is *known* and differs AND the folder shares no significant word with the claimed title, so a localized variant that merely translates the name is left alone rather than wiped. Root strays (video directly in `PROCESSED_TV`) are included ONLY when the identity row is the sole signal and the filename contradicts that request — offered as a `clear` (no folder evidence, so it cannot be re-pointed safely); an attributable root stray is the move section's job. Movies are flat and excluded. Re-point rows are pre-ticked, clear rows (with a `warning`) are unticked.
 - **A RAR archive set is its own content type, not "none".** `/:id/content-info` counts split-RAR parts (`.rar`/`.r00`/`.partN.rar`/`.NNN`) and reports `type: "archive"` (with `archiveParts`) when there is no video file, so the TorrentPanel badge says "RAR archive" instead of the misleading "No video files". `needsProcessing` is true for it too. **Extraction is a WORKSPACE SCRIPT, never a TorrentPanel button** (a torrent panel is not a workspace, and `/download` is immutable). The user attaches "Extract archives" when creating the workspace (ScriptDropdown) and runs it from the workspace manager; see "Workspace Scripts" below.
+- **The orphan list classifies each entry (`classifyDownloadContent`) and refuses a packed one.** `POST /trackers/orphans/move` renames an entry into /Processed, which is only meaningful for a playable FILE: a RAR set is its volumes and a Blu-ray disc is `BDMV/`, and a folder in the processed root is invisible to the panel (it lists video files DIRECTLY inside a season dir). So a `disc`/`archive` entry is refused with the reason on the row ("use To workspace"), the row carries a warn badge ("Blu-ray disc"/"RAR archive"), and the per-item failure is now shown instead of only counted in a toast. Precedence inside a folder is `disc > video > archive`: a release that ships a real video AND stray archive parts is usable as it is, and refusing it would be a regression. Samples (`sample/`, `trailer*`, `preview*`) never count as content.
+- **`renameSync` cannot cross filesystems, and neither can a hardlink.** If the download tree and /Processed are separate mounts, the orphan move now copies the entry (`fs.cpSync`) and removes the download copy (logged, because it costs the release's full size) instead of failing with a bare `EXDEV`.
 
 - **A packed episode file moves the whole tail of the season.** When a release packs
   TMDB's double episode into one file it keeps only the FIRST number (DuckTales
@@ -1437,6 +1461,12 @@ SEERR_API_KEY=
 - [ ] Workspace "Complete & Import" places series outputs under the canonical `<Show>/<Sxx>/` tree (filenames kept) and stores PROCESSED-root-relative `processed_files` paths
 - [ ] Workspace scripts: definitions come from `GET /api/requests/workspace-scripts`; selection persists in `metadata.scripts`; "Run scripts" runs them (inputs/ → output/) via `POST /:id/workspaces/:index/run`
 - [ ] `extract-archives` accepts only first volumes (`.rar`/`.part1.rar`/`.7z.001`/`.7z`/`.zip`/`.001`), rejects continuations (`.r00`/`.part2.rar`), collapses a lone wrapper folder, and reports password-protected / missing-volume / no-tool errors clearly
+- [ ] `remux-bluray` finds the disc root under `inputs/`, remuxes the LONGEST `.mpls` playlist with mkvmerge (chapters + seamless branching), falls back to the largest `.m2ts` via `ffmpeg -map 0 -c copy`, names the output after the disc folder, and reports "no BDMV structure" / "no remux tool installed" / encrypted-disc (AACS/BD+) clearly
+- [ ] A Blu-ray disc orphan is REFUSED by "Move to Processed" (the folder would be invisible and unplayable) and offered "To workspace", which hardlinks it into `inputs/` with `remux-bluray` pre-attached and opens the workspace manager
+- [ ] A split-RAR orphan is refused by "Move to Processed" for the same reason and captured the same way with `extract-archives` pre-attached
+- [ ] Orphan → workspace re-resolves the request server-side (identity inode, then title/season) and never trusts a client-sent request id; nothing inside `/download` is renamed or removed
+- [ ] A failed/refused orphan move names the reason on the ROW and in the toast, not just "1 failed"
+- [ ] The orphan list has select-all / deselect-all acting on the visible rows (the list pre-selects everything on scan, but a move used to clear the picks with no way back)
 - [ ] Navbar Workspaces dropdown routes a native series to `/native/:id` (arr-linked to `/managed/:sonarrId`, movies to `/requests/:id`) — never an internal request id to `/managed/:id`
 - [ ] Processed panel hides a series root stray whose only claim is a `media_files` row (no association/twin), but still shows the request's own associated stray until normalized
 - [ ] "Normalize Processed" preview lists recoverable series strays with evidence + warnings (identity-only mismatches unticked), and Apply relocates the ticked files inode-verifiably into `<Show>/<Sxx>/`, rewriting the owner's `processed_files` paths

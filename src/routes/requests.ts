@@ -609,6 +609,57 @@ function collectVideoInodes(root: string): Set<number> {
   return inodes;
 }
 
+// Split-RAR / multi-volume archive parts: old scene (.rar/.r00…), the newer
+// `.partN.rar` form and the numbered `.001`. A release shipped this way has NO
+// playable file until it is extracted, which is why an orphan gets a hint about
+// the workspace script that can turn it into one.
+const ARCHIVE_PART_RE = /\.(?:rar|r\d{2,3}|part\d+\.rar|\d{3})$/i;
+const SAMPLE_DIR_RE = /^(?:sample|samples|trailer|trailers|preview|previews|extras|featurettes)$/i;
+const SAMPLE_FILE_RE = /sample|trailer|preview/i;
+
+/**
+ * What a download entry actually IS, so the UI can offer the workspace script
+ * that can turn it into something playable: a Blu-ray disc (BDMV/STREAM), a
+ * split-archive set, a plain video, or nothing playable. Samples are ignored —
+ * a RAR set that also ships a sample .mkv must still read as an archive, or the
+ * hint would hide the packed feature. A genuinely playable video outranks a
+ * stray archive part for the opposite reason: the release is usable as it is,
+ * and refusing to move it would be a regression.
+ */
+function classifyDownloadContent(root: string, isDir: boolean): "disc" | "archive" | "video" | "none" {
+  if (!isDir) {
+    const name = path.basename(root);
+    if (ARCHIVE_PART_RE.test(name)) return "archive";
+    return VIDEO_FILE_RE.test(name) ? "video" : "none";
+  }
+  let disc = false;
+  let archive = false;
+  let video = false;
+  const walk = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.name.startsWith(".")) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        if (e.name === "BDMV" && fs.existsSync(path.join(full, "STREAM"))) { disc = true; continue; }
+        if (e.name === "CERTIFICATE" || SAMPLE_DIR_RE.test(e.name)) continue;
+        walk(full, depth + 1);
+      } else if (ARCHIVE_PART_RE.test(e.name)) {
+        archive = true;
+      } else if (VIDEO_FILE_RE.test(e.name) && !SAMPLE_FILE_RE.test(e.name)) {
+        video = true;
+      }
+    }
+  };
+  walk(root, 0);
+  if (disc) return "disc";
+  if (video) return "video";
+  if (archive) return "archive";
+  return "none";
+}
+
 function dirSizeBytes(p: string): number {
   let st;
   try { st = fs.statSync(p); } catch { return 0; }
@@ -780,6 +831,43 @@ async function findBestRequestForDownload(db: Database, name: string, type: stri
     }
   }
   return best;
+}
+
+// Which request an orphaned download ENTRY belongs to: the identity row of its
+// inodes first (the same file reached /Processed and was registered), then a
+// title/season match. Shared by the orphan scan (which reports it on the row)
+// and the orphan → workspace action (which must not trust a client-sent id).
+async function matchedRequestForDownloadEntry(
+  db: Database,
+  full: string,
+  name: string,
+  rootType: "movie" | "series",
+  inodes: Set<number>,
+): Promise<{ id: number; title: string; season: number | null } | null> {
+  const parsed = parseTorrentName(name);
+  const seasonFilter = rootType === "series" && parsed.season != null ? parsed.season : null;
+  if (inodes.size) {
+    const list = [...inodes];
+    let dev: number | null = null;
+    try { dev = fs.statSync(full).dev; } catch {}
+    const keys = db.prepare(
+      `SELECT library_key, COUNT(*) AS c FROM media_files
+       WHERE inode IN (${list.map(() => "?").join(",")})` +
+      (dev != null ? " AND dev = ?" : "") +
+      ` AND library_key != ''
+       GROUP BY library_key ORDER BY c DESC LIMIT 5`,
+    ).all(...(dev != null ? [...list, dev] : list)) as any[];
+    for (const k of keys) {
+      const req = db.prepare(
+        "SELECT id, title, season FROM media_requests WHERE library_key = ?" +
+        (seasonFilter != null ? " AND (season = ? OR season IS NULL)" : "") +
+        " ORDER BY season LIMIT 1",
+      ).get(...(seasonFilter != null ? [k.library_key, seasonFilter] : [k.library_key])) as any;
+      if (req) return { id: req.id, title: req.title, season: req.season ?? null };
+    }
+  }
+  const matched = await findBestRequestForDownload(db, name, rootType, seasonFilter);
+  return matched ? { id: matched.id, title: matched.title, season: matched.season ?? null } : null;
 }
 
 // Link a torrent (already in qBittorrent) to the best-matching request by
@@ -9021,8 +9109,6 @@ alreadyExtra = true;
       } catch {}
     }
     const existsInProcessed = inodes.size > 0 && [...inodes].every((ino) => procInodes.has(ino));
-    const parsed = parseTorrentName(name);
-    const seasonFilter = rootType === "series" && parsed.season != null ? parsed.season : null;
     // Identity-first: an inode registered in media_files (the same file already
     // hardened into /Processed) pins the exact library_key, so a localized
     // collection name never has to be guessed by word overlap — "Xiaolin -
@@ -9030,30 +9116,7 @@ alreadyExtra = true;
     // the fuzzy matcher returns null. The name match stays the fallback for
     // entries whose download inode was never registered (a Complete & Import
     // remux writes a NEW inode, so nothing links it to the request).
-    let matched: any = null;
-    if (inodes.size) {
-      const list = [...inodes];
-      let dev: number | null = null;
-      try { dev = fs.statSync(full).dev; } catch {}
-      const keys = db.prepare(
-        `SELECT library_key, COUNT(*) AS c FROM media_files
-         WHERE inode IN (${list.map(() => "?").join(",")})` +
-        (dev != null ? " AND dev = ?" : "") +
-        ` AND library_key != ''
-         GROUP BY library_key ORDER BY c DESC LIMIT 5`,
-      ).all(...(dev != null ? [...list, dev] : list)) as any[];
-      for (const k of keys) {
-        const req = db.prepare(
-          "SELECT id, title, season FROM media_requests WHERE library_key = ?" +
-          (seasonFilter != null ? " AND (season = ? OR season IS NULL)" : "") +
-          " ORDER BY season LIMIT 1",
-        ).get(...(seasonFilter != null ? [k.library_key, seasonFilter] : [k.library_key])) as any;
-        if (req) { matched = req; break; }
-      }
-    }
-    if (!matched) {
-      matched = await findBestRequestForDownload(db, name, rootType, seasonFilter);
-    }
+    const matched = await matchedRequestForDownloadEntry(db, full, name, rootType, inodes);
     return {
       path: full,
       type: rootType,
@@ -9062,6 +9125,10 @@ alreadyExtra = true;
       sizeMb: Math.round(dirSizeBytes(full) / (1024 * 1024)),
       videoCount: inodes.size,
       existsInProcessed,
+      // What the entry IS, so the UI can offer "To workspace" with the script
+      // that can turn it into something playable (disc → remux-bluray,
+      // archive set → extract-archives).
+      content: classifyDownloadContent(full, isDir),
       matchedRequest: matched ? { id: matched.id, title: matched.title, season: matched.season ?? null } : null,
     };
   };
@@ -9725,16 +9792,46 @@ alreadyExtra = true;
           results.push(out);
           continue;
         }
+        const isDir = fs.statSync(p).isDirectory();
+        const content = classifyDownloadContent(p, isDir);
+        // A packed release has NO playable file: a RAR set is its volumes, and a
+        // Blu-ray disc is BDMV/. Renaming that folder into /Processed keeps it
+        // packed, and the processed panel only lists video files DIRECTLY inside
+        // a season dir, so the folder is invisible there as well — the user
+        // would have "moved" 40 GB into nothing. Refuse and name the action
+        // that does work (a workspace script turns it into an MKV first).
+        if (content === "archive" || content === "disc") {
+          out.content = content;
+          out.error =
+            content === "disc"
+              ? 'Blu-ray disc folder — use "To workspace" (Remux Blu-ray disc), then Complete & Import'
+              : 'Packed archive (RAR/7z) — use "To workspace" (Extract archives), then Complete & Import';
+          results.push(out);
+          continue;
+        }
         const { destDir } = processedDestForEntry(p, type);
-        const dest = type === "movie" ? path.join(destDir, path.basename(p)) : path.join(destDir, path.basename(p));
+        const dest = path.join(destDir, path.basename(p));
         fs.mkdirSync(destDir, { recursive: true });
         if (fs.existsSync(dest)) {
           out.error = `Destination already exists: ${dest}`;
           results.push(out);
           continue;
         }
+        let method: "rename" | "copy" = "rename";
         try {
-          fs.renameSync(p, dest);
+          try {
+            fs.renameSync(p, dest);
+          } catch (err: any) {
+            // rename() cannot cross a filesystem boundary, and neither can a
+            // hardlink (the reason this app wants both trees on one volume).
+            // Copy the entry and drop the download copy rather than failing the
+            // move outright; the size is logged because it is a real cost.
+            if (err.code !== "EXDEV") throw err;
+            console.warn(`[Trackers] Orphan ${p} is on another filesystem — copying to ${dest}`);
+            fs.cpSync(p, dest, { recursive: true, errorOnExist: true, force: false, preserveTimestamps: true });
+            fs.rmSync(p, { recursive: true, force: true });
+            method = "copy";
+          }
         } catch (err: any) {
           out.error = err.message;
           results.push(out);
@@ -9748,12 +9845,75 @@ alreadyExtra = true;
             season: ident?.season ?? 0,
           });
         } catch {}
-        console.log(`[Trackers] Moved orphan ${p} → ${dest}`);
-        results.push({ ...out, ok: true, dest, type });
+        console.log(`[Trackers] Moved orphan ${p} → ${dest} (${method})`);
+        results.push({ ...out, ok: true, dest, type, method, content });
       }
       res.json({ results });
     } catch (error: any) {
       console.error("Error moving orphans:", error);
+      res.status(500).json({ error: error.message });
+    }
+  });
+
+  // POST /api/requests/trackers/orphans/to-workspace - capture an orphaned
+  // download entry (typically a packed release: split-RAR set or a Blu-ray disc
+  // folder) into a workspace for the request it belongs to, with the workspace
+  // script that can turn it into ONE playable file already attached.
+  //
+  // The download copy is only ever READ: moveToWorkspaceSync hardlinks it into
+  // inputs/, so nothing inside /download is renamed, modified or removed.
+  //
+  // The request is re-resolved here from disk (identity, then title/season) and
+  // never taken from the client — a requestId in the body would be an
+  // unverified claim on a franchise the caller may not own.
+  router.post("/trackers/orphans/to-workspace", async (req: Request, res: Response) => {
+    try {
+      const p = String(req.body?.path || "");
+      const type = req.body?.type === "movie" ? "movie" : "series";
+      if (!p || !isWithinDownloadRoot(p)) {
+        return res.status(400).json({ error: "Path is outside download directories" });
+      }
+      if (!fs.existsSync(p)) return res.status(404).json({ error: "Path no longer exists" });
+
+      const isDir = fs.statSync(p).isDirectory();
+      const content = classifyDownloadContent(p, isDir);
+      if (content === "none") {
+        return res.status(400).json({ error: "Nothing to process — no video, archive or disc structure found" });
+      }
+
+      const inodes = isDir ? collectVideoInodes(p) : new Set<number>();
+      if (!isDir && VIDEO_FILE_RE.test(path.basename(p))) {
+        try { inodes.add(fs.statSync(p).ino); } catch {}
+      }
+      const matched = await matchedRequestForDownloadEntry(db, p, path.basename(p), type, inodes);
+      if (!matched) {
+        return res.status(400).json({
+          error: "No matching request — link this release to a request first (Trackers → Link to request)",
+        });
+      }
+
+      // The script that makes the entry playable, pre-attached so "Run scripts"
+      // in the workspace manager is the next click. A plain video needs none.
+      const scripts =
+        content === "disc" ? ["remux-bluray"] : content === "archive" ? ["extract-archives"] : [];
+      const wsConfig = scripts.length > 0 ? { scripts } : undefined;
+      const result = moveToWorkspaceSync(p, matched.id, matched.title, undefined, undefined, undefined, wsConfig);
+      if (!result.success) return res.status(500).json({ error: result.error });
+
+      const wsDir = path.dirname(path.dirname(result.destination || ""));
+      const ws = listWorkspaces(matched.id, matched.title).find((w) => path.resolve(w.path) === path.resolve(wsDir));
+      console.log(`[Trackers] Orphan ${p} → workspace ${wsDir} (request #${matched.id}, ${content})`);
+      res.json({
+        success: true,
+        requestId: matched.id,
+        requestTitle: matched.title,
+        workspaceIndex: ws?.index ?? 1,
+        workspacePath: wsDir,
+        content,
+        scripts,
+      });
+    } catch (error: any) {
+      console.error("Error moving orphan to workspace:", error);
       res.status(500).json({ error: error.message });
     }
   });
@@ -11302,11 +11462,8 @@ router.post("/:id/fix-identity", async (req: Request, res: Response) => {
       }
 
       const VIDEO_EXTS = new Set([".mkv", ".mp4", ".avi", ".mov", ".ts", ".m2ts", ".wmv"]);
-      // Split-RAR archive parts: old scene naming (.rar/.r00/.r01…), the newer
-      // multi-volume form (.part1.rar) and the numbered form (.001/.002). A
-      // release shipped as an archive has NO video file until it is extracted,
-      // so reporting it as "none" hid what it actually is.
-      const ARCHIVE_PART_RE = /\.(?:rar|r\d{2,3}|part\d+\.rar|\d{3})$/i;
+      // A release shipped as a split archive has NO video file until it is
+      // extracted, so reporting it as "none" hid what it actually is.
       const videoFiles: { name: string; size: number; path: string }[] = [];
       let hasBdmv = false;
       let archiveParts = 0;

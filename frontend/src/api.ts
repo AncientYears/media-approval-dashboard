@@ -678,6 +678,23 @@ export async function moveOrphans(items: { path: string; type: "movie" | "series
   return response.data;
 }
 
+/** Hardlink an orphaned download entry into a workspace for the request it
+ *  belongs to, with the unpacking script (extract-archives / remux-bluray)
+ *  already attached. The server re-resolves the request from disk; nothing in
+ *  /download is modified. */
+export async function orphanToWorkspace(item: { path: string; type: "movie" | "series" }) {
+  const response = await api.post("/requests/trackers/orphans/to-workspace", item);
+  return response.data as {
+    success: boolean;
+    requestId: number;
+    requestTitle: string;
+    workspaceIndex: number;
+    workspacePath: string;
+    content: "disc" | "archive" | "video";
+    scripts: string[];
+  };
+}
+
 /** Delete an orphan that is a leftover hardlink already present in /Processed — removes only the /download copy. */
 export async function deleteOrphans(items: { path: string; type: "movie" | "series" }[]) {
   const response = await api.post("/requests/trackers/orphans/delete", { items });

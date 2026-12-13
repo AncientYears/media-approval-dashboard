@@ -27,6 +27,12 @@ export const WORKSPACE_SCRIPTS: WorkspaceScriptDef[] = [
     description:
       "Unpack split-RAR / 7z / zip archives from inputs/ into output/ (requires 7z/p7zip or unrar).",
   },
+  {
+    id: "remux-bluray",
+    label: "Remux Blu-ray disc",
+    description:
+      "Remux a Blu-ray disc folder (BDMV/STREAM) from inputs/ into one playable MKV in output/ (requires mkvmerge; ffmpeg is the fallback).",
+  },
 ];
 
 export interface ScriptRunResult {
@@ -34,7 +40,10 @@ export interface ScriptRunResult {
   label: string;
   success: boolean;
   message: string;
+  /** Archive script: the first volumes it fed to the extractor. */
   extracted?: string[];
+  /** Blu-ray script: the MKV names it wrote into output/. */
+  created?: string[];
   errors?: string[];
 }
 
@@ -117,6 +126,168 @@ function collapseSingleWrapper(outputDir: string): void {
   } catch {}
 }
 
+/**
+ * A Blu-ray "disc" is the folder that CONTAINS BDMV/STREAM — a release folder
+ * usually wraps it, so it is rarely the workspace root itself. BDMV and
+ * CERTIFICATE are never descended into, and the search stops five levels down
+ * so a large download tree cannot stall the script.
+ */
+function findDiscRoots(dir: string, depth = 0): string[] {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  if (entries.some((e) => e.isDirectory() && e.name === "BDMV")) {
+    if (fs.existsSync(path.join(dir, "BDMV", "STREAM"))) return [dir];
+  }
+  if (depth >= 5) return [];
+  const roots: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (entry.name.startsWith(".") || entry.name === "BDMV" || entry.name === "CERTIFICATE") continue;
+    roots.push(...findDiscRoots(path.join(dir, entry.name), depth + 1));
+  }
+  return roots;
+}
+
+/** Name for the generated MKV: the disc's own folder, or the workspace's title
+ *  when inputs/ IS the disc (that folder is `{requestId}-{sanitized title}`). */
+function discLabel(discRoot: string, wsPath: string): string {
+  const inputs = path.resolve(path.join(wsPath, "inputs"));
+  const root = path.resolve(discRoot);
+  if (root === inputs) return path.basename(path.resolve(wsPath)).replace(/^\d+-/, "") || "disc";
+  return path.basename(root) || "disc";
+}
+
+/**
+ * The main feature is the LONGEST playlist, and going through the playlist is
+ * the only way to keep chapters and to assemble a seamless-branching feature
+ * from its several streams (STREAM/*.m2ts alone cannot). `mkvmerge -J` reports
+ * the summed duration of the playlist's play items — exactly the comparison
+ * wanted — and an unreadable playlist is skipped rather than fatal.
+ */
+async function pickMainPlaylist(discRoot: string): Promise<string | null> {
+  const dir = path.join(discRoot, "BDMV", "PLAYLIST");
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((n) => /\.mpls$/i.test(n));
+  } catch {
+    return null;
+  }
+  let best: { file: string; duration: number } | null = null;
+  for (const name of names) {
+    const file = path.join(dir, name);
+    try {
+      const { stdout } = await execFileAsync("mkvmerge", ["-J", file], { maxBuffer: 32 * 1024 * 1024 });
+      const info = JSON.parse(stdout);
+      if (!info?.container?.recognized) continue;
+      const duration = Number(info?.container?.properties?.duration ?? 0);
+      if (duration > 0 && (!best || duration > best.duration)) best = { file, duration };
+    } catch {
+      // Skip: the largest .m2ts is still a usable fallback.
+    }
+  }
+  return best?.file ?? null;
+}
+
+function largestStream(discRoot: string): string | null {
+  const dir = path.join(discRoot, "BDMV", "STREAM");
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).filter((n) => /\.m2ts$/i.test(n));
+  } catch {
+    return null;
+  }
+  let best: { file: string; size: number } | null = null;
+  for (const name of names) {
+    const file = path.join(dir, name);
+    try {
+      const size = fs.statSync(file).size;
+      if (!best || size > best.size) best = { file, size };
+    } catch {}
+  }
+  return best?.file ?? null;
+}
+
+async function runRemuxBluray(wsPath: string): Promise<ScriptRunResult> {
+  const def = WORKSPACE_SCRIPTS.find((s) => s.id === "remux-bluray")!;
+  const inputsDir = path.join(wsPath, "inputs");
+  const outputDir = path.join(wsPath, "output");
+  fs.mkdirSync(outputDir, { recursive: true });
+
+  const discs = findDiscRoots(inputsDir);
+  if (discs.length === 0) {
+    return {
+      id: def.id,
+      label: def.label,
+      success: false,
+      message: "No Blu-ray disc found in inputs/ (expected a folder containing BDMV/STREAM)",
+    };
+  }
+
+  const hasMkvmerge = await commandExists("mkvmerge");
+  const hasFfmpeg = await commandExists("ffmpeg");
+  if (!hasMkvmerge && !hasFfmpeg) {
+    return {
+      id: def.id,
+      label: def.label,
+      success: false,
+      message: "No remux tool found — install mkvtoolnix (mkvmerge) or ffmpeg on the server",
+    };
+  }
+
+  const created: string[] = [];
+  const errors: string[] = [];
+  for (const disc of discs) {
+    const label = discLabel(disc, wsPath);
+    let dest = path.join(outputDir, `${label}.mkv`);
+    for (let n = 2; fs.existsSync(dest); n++) dest = path.join(outputDir, `${label} (${n}).mkv`);
+    try {
+      if (hasMkvmerge) {
+        const source = (await pickMainPlaylist(disc)) ?? largestStream(disc);
+        if (!source) throw new Error("no PLAYLIST/.mpls or STREAM/.m2ts found");
+        await execFileAsync("mkvmerge", ["-o", dest, "--title", label, source], { maxBuffer: 64 * 1024 * 1024 });
+      } else {
+        const source = largestStream(disc);
+        if (!source) throw new Error("no STREAM/.m2ts found");
+        await execFileAsync(
+          "ffmpeg",
+          ["-i", source, "-map", "0", "-c", "copy", "-map_chapters", "-1", "-y", dest],
+          { maxBuffer: 64 * 1024 * 1024 },
+        );
+      }
+      if (!fs.existsSync(dest) || fs.statSync(dest).size === 0) throw new Error("remux produced no output");
+      created.push(path.basename(dest));
+    } catch (err: any) {
+      const raw = `${err?.stderr || ""}\n${err?.stdout || ""}\n${err?.message || err}`.trim();
+      const lc = raw.toLowerCase();
+      let reason = raw.split(/\r?\n/).filter(Boolean).slice(-2).join(" ").slice(0, 300) || "remux failed";
+      if (lc.includes("aacs") || lc.includes("bd+") || lc.includes("encrypt")) {
+        reason = "encrypted Blu-ray (AACS/BD+) — decrypt it first (e.g. MakeMKV)";
+      }
+      errors.push(`${label}: ${reason}`);
+      try {
+        if (fs.existsSync(dest)) fs.rmSync(dest, { force: true });
+      } catch {}
+    }
+  }
+
+  if (created.length === 0) {
+    return { id: def.id, label: def.label, success: false, message: "No disc could be remuxed", errors };
+  }
+  const failed = errors.length > 0 ? ` (${errors.length} failed)` : "";
+  return {
+    id: def.id,
+    label: def.label,
+    success: true,
+    message: `Remuxed ${created.length} disc${created.length !== 1 ? "s" : ""} into output/${failed}`,
+    created,
+    errors: errors.length > 0 ? errors : undefined,
+  };
+}
+
 async function runExtractArchives(wsPath: string): Promise<ScriptRunResult> {
   const def = WORKSPACE_SCRIPTS.find((s) => s.id === "extract-archives")!;
   const inputsDir = path.join(wsPath, "inputs");
@@ -193,6 +364,8 @@ export async function runWorkspaceScripts(scriptIds: string[], wsPath: string): 
     }
     if (id === "extract-archives") {
       results.push(await runExtractArchives(wsPath));
+    } else if (id === "remux-bluray") {
+      results.push(await runRemuxBluray(wsPath));
     } else {
       results.push({ id, label: def.label, success: false, message: "Script not implemented" });
     }

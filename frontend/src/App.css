@@ -3211,6 +3211,13 @@ body {
   font-size: 0.68rem;
 }
 
+/* A packed release (RAR set / Blu-ray disc) has no playable file — the badge
+   warns before the user tries to "Move to Processed" 40 GB into nowhere. */
+.tracker-badge-warn {
+  background: rgba(248, 113, 113, 0.16);
+  color: #fca5a5;
+}
+
 .tracker-linked {
   color: #6ee7b7;
   font-size: 0.78rem;
@@ -3542,4 +3549,27 @@ body {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+/* Select all / deselect all sits above the orphan list, acting on the rows the
+   user can actually see. */
+.orphan-select-all {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0 8px;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.orphan-select-all input[type="checkbox"] {
+  accent-color: var(--primary);
+}
+
+/* A per-row refusal reason ("use To workspace…") is the actionable part of a
+   failed move, so it lives on the row instead of only in a count toast. */
+.tracker-orphan-error {
+  margin-top: 2px;
+  font-size: 0.75rem;
 }

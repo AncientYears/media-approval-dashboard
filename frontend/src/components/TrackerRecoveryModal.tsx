@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
-import { scanTrackers, restoreTrackers, linkTrackerTorrent, moveOrphans, deleteOrphans, removeDuplicateTrackers } from "../api";
+import { scanTrackers, restoreTrackers, linkTrackerTorrent, moveOrphans, deleteOrphans, removeDuplicateTrackers, orphanToWorkspace } from "../api";
 import { useToast } from "./Toast";
+import WorkspaceManagerModal from "./WorkspaceManagerModal";
 
 interface MissingFile {
   torrentPath: string;
@@ -44,6 +45,25 @@ interface TrackerRow {
   storedTracker: boolean;
 }
 
+/** What the entry actually holds. A packed release (RAR set / Blu-ray disc) has
+ *  no playable file, so "Move to Processed" is the wrong action for it — the
+ *  drive script is, and the row says so. */
+type OrphanContent = "disc" | "archive" | "video" | "none";
+
+const CONTENT_LABEL: Record<OrphanContent, string> = {
+  disc: "Blu-ray disc",
+  archive: "RAR archive",
+  video: "video",
+  none: "no playable content",
+};
+
+const CONTENT_HINT: Record<OrphanContent, string> = {
+  disc: "No playable file — BDMV disc structure. Use To workspace → Remux Blu-ray disc.",
+  archive: "No playable file — split archive volumes. Use To workspace → Extract archives.",
+  video: "A playable video file.",
+  none: "Nothing playable, and no archive or disc structure to unpack.",
+};
+
 interface OrphanRow {
   path: string;
   type: "movie" | "series";
@@ -52,6 +72,8 @@ interface OrphanRow {
   sizeMb: number;
   videoCount: number;
   existsInProcessed: boolean;
+  /** Older backend builds omit this — treat a missing value as unknown. */
+  content?: OrphanContent;
   matchedRequest: { id: number; title: string; season: number | null } | null;
 }
 
@@ -224,6 +246,11 @@ export default function TrackerRecoveryModal({ onClose }: { onClose: () => void 
   const [tab, setTab] = useState<"trackers" | "orphans">("trackers");
   const [types, setTypes] = useState<Record<string, "movie" | "series">>({});
   const [orphanPicks, setOrphanPicks] = useState<Set<string>>(new Set());
+  /** Per-row failure text, so a refused/failed move names the reason instead of
+   *  only counting ("1 failed") in a toast. */
+  const [orphanErrors, setOrphanErrors] = useState<Record<string, string>>({});
+  /** Workspace opened right after an orphan was captured into one. */
+  const [wsTarget, setWsTarget] = useState<{ requestId: number; index: number } | null>(null);
   const [allowMissingMap, setAllowMissingMap] = useState<Record<string, boolean>>({});
   const [healNote, setHealNote] = useState<string | null>(null);
   const { toast } = useToast();
@@ -358,6 +385,15 @@ export default function TrackerRecoveryModal({ onClose }: { onClose: () => void 
     });
   }
 
+  // Bulk pick for the orphan list. Acts on what is VISIBLE, so the checkbox is
+  // never "all of something the user cannot see". The list pre-selects every
+  // orphan on scan, but after a move clears the picks there was no way back.
+  function toggleAllOrphans() {
+    const all = scan?.orphans || [];
+    const every = all.length > 0 && all.every((o) => orphanPicks.has(o.path));
+    setOrphanPicks(every ? new Set() : new Set(all.map((o) => o.path)));
+  }
+
   // A download orphan that is a leftover hardlink of a file already in
   // /Processed (same inode) can be deleted: it removes only the /download
   // copy — content, inode identity and the request all live on in Processed,
@@ -392,15 +428,62 @@ export default function TrackerRecoveryModal({ onClose }: { onClose: () => void 
     markBusy("move-orphans");
     try {
       const res = await moveOrphans(selected.map((o) => ({ path: o.path, type: o.type })));
-      const ok = res.results?.filter((r: any) => r.ok).length || 0;
-      const bad = res.results?.filter((r: any) => !r.ok).length || 0;
-      toast(`Moved ${ok} orphan(s) to Processed${bad ? `, ${bad} failed` : ""}`, bad ? "error" : "success");
+      const failures: { path: string; error: string }[] = (res.results || []).filter((r: any) => !r.ok);
+      const ok = (res.results?.length || 0) - failures.length;
+      // Name the reason on the row AND in the toast: the server's per-item text
+      // ("Packed archive (RAR/7z) — use To workspace…") is the only thing that
+      // tells the user what to do instead.
+      setOrphanErrors(Object.fromEntries(failures.map((f) => [f.path, f.error])));
+      if (failures.length === 0) {
+        toast(`Moved ${ok} orphan(s) to Processed`, "success");
+      } else {
+        const first = failures[0].error;
+        toast(
+          `Moved ${ok}, ${failures.length} failed — ${first}${failures.length > 1 ? " (see the rows for the rest)" : ""}`,
+          "error",
+        );
+      }
       setOrphanPicks(new Set());
       await load(true);
     } catch (err: any) {
       toast(err?.response?.data?.error || err.message, "error");
     } finally {
       clearBusy("move-orphans");
+    }
+  }
+
+  // Capture ONE orphan (usually a packed release: a RAR set or a Blu-ray disc
+  // folder) into a workspace, with the script that makes it playable already
+  // attached, then open that workspace so the next click is "Run scripts".
+  // /download is only read — moveToWorkspaceSync hardlinks into inputs/.
+  async function orphanToWorkspaceRow(o: OrphanRow) {
+    const busyKey = `ws-${o.path}`;
+    markBusy(busyKey);
+    try {
+      const res = await orphanToWorkspace({ path: o.path, type: o.type });
+      setOrphanErrors((prev) => {
+        const next = { ...prev };
+        delete next[o.path];
+        return next;
+      });
+      toast(
+        `"${o.name}" → workspace #${res.workspaceIndex} (request #${res.requestId})${
+          res.scripts?.length ? ` with ${res.scripts.join(", ")}` : ""
+        }`,
+        "success",
+      );
+      setOrphanPicks((prev) => {
+        const next = new Set(prev);
+        next.delete(o.path);
+        return next;
+      });
+      setWsTarget({ requestId: res.requestId, index: res.workspaceIndex });
+    } catch (err: any) {
+      const msg = err?.response?.data?.error || err.message;
+      setOrphanErrors((prev) => ({ ...prev, [o.path]: msg }));
+      toast(msg, "error");
+    } finally {
+      clearBusy(busyKey);
     }
   }
 
@@ -602,42 +685,90 @@ export default function TrackerRecoveryModal({ onClose }: { onClose: () => void 
           {!loading && scan && tab === "orphans" && (
             <div className="tracker-section">
               <div className="tracker-section-title">
-                One-time catch-all: download files with no torrent and no saved tracker get moved into /Processed.
+                One-time catch-all: download files with no torrent and no saved tracker. A plain video can go
+                straight into /Processed; a packed release (RAR set or Blu-ray disc) has to be unpacked in a
+                workspace first, which is what <strong>To workspace</strong> is for.
               </div>
               {orphans.length === 0 && <div className="tor-empty">No orphaned download files.</div>}
               {orphans.length > 0 && (
-                <div className="tracker-list">
-                  {orphans.map((o) => {
-                    const delBusy = busy.has(`del-${o.path}`);
-                    return (
-                      <div className={`tracker-item tracker-orphan ${delBusy ? "tracker-item-busy" : ""}`} key={o.path}>
-                        <input type="checkbox" checked={orphanPicks.has(o.path)} onChange={() => toggleOrphan(o.path)} />
-                        <div className="tracker-orphan-info">
-                          <div className="tracker-name" title={o.path}>
-                            {o.name}
-                            {o.isDir && " /"}
+                <>
+                  <label className="orphan-select-all">
+                    <input
+                      type="checkbox"
+                      checked={orphans.every((o) => orphanPicks.has(o.path))}
+                      ref={(el) => {
+                        if (el) el.indeterminate = orphanPicks.size > 0 && !orphans.every((o) => orphanPicks.has(o.path));
+                      }}
+                      onChange={toggleAllOrphans}
+                    />
+                    <span>
+                      {orphans.every((o) => orphanPicks.has(o.path)) ? "Deselect all" : "Select all"} ({orphanPicks.size}/
+                      {orphans.length} selected)
+                    </span>
+                  </label>
+                  <div className="tracker-list">
+                    {orphans.map((o) => {
+                      const delBusy = busy.has(`del-${o.path}`);
+                      const wsBusy = busy.has(`ws-${o.path}`);
+                      const content = o.content;
+                      const packed = content === "archive" || content === "disc";
+                      return (
+                        <div
+                          className={`tracker-item tracker-orphan ${delBusy || wsBusy ? "tracker-item-busy" : ""}`}
+                          key={o.path}
+                        >
+                          <input type="checkbox" checked={orphanPicks.has(o.path)} onChange={() => toggleOrphan(o.path)} />
+                          <div className="tracker-orphan-info">
+                            <div className="tracker-name" title={o.path}>
+                              {o.name}
+                              {o.isDir && " /"}
+                            </div>
+                            <div className="tracker-item-sub">
+                              <span>{o.type}</span>
+                              <span>{fmtMB(o.sizeMb)}</span>
+                              {content && (
+                                <span className={`badge tracker-badge${packed ? " tracker-badge-warn" : ""}`} title={CONTENT_HINT[content]}>
+                                  {CONTENT_LABEL[content]}
+                                </span>
+                              )}
+                              {o.existsInProcessed && <span className="badge tracker-badge">already in processed</span>}
+                              {o.matchedRequest && (
+                                <span className="tracker-linked">
+                                  → request #{o.matchedRequest.id} {o.matchedRequest.title}
+                                </span>
+                              )}
+                            </div>
+                            {orphanErrors[o.path] && <div className="tor-error tracker-orphan-error">{orphanErrors[o.path]}</div>}
                           </div>
-                          <div className="tracker-item-sub">
-                            <span>{o.type}</span>
-                            <span>{fmtMB(o.sizeMb)}</span>
-                            {o.existsInProcessed && <span className="badge tracker-badge">already in processed</span>}
-                            {o.matchedRequest && <span className="tracker-linked">→ request #{o.matchedRequest.id}</span>}
-                          </div>
+                          {o.matchedRequest && content !== "none" && (
+                            <button
+                              className="btn btn-small btn-secondary"
+                              disabled={globalBusy || delBusy || wsBusy}
+                              title={
+                                packed
+                                  ? "Hardlink this packed release into a workspace with the unpacking script attached, so it can become one playable file. Nothing in /download is modified."
+                                  : "Hardlink this into a workspace to process it (inputs/ → output/) without touching /download."
+                              }
+                              onClick={() => orphanToWorkspaceRow(o)}
+                            >
+                              {wsBusy ? "…" : "To workspace"}
+                            </button>
+                          )}
+                          {o.existsInProcessed && o.matchedRequest && (
+                            <button
+                              className="btn btn-small btn-danger"
+                              disabled={globalBusy || delBusy}
+                              title="This file's content is already hardlinked into /Processed — deleting removes only this leftover download copy. Saved-tracker restores match files by bytes, so the content is still found next time."
+                              onClick={() => deleteOrphan(o)}
+                            >
+                              Delete
+                            </button>
+                          )}
                         </div>
-                        {o.existsInProcessed && o.matchedRequest && (
-                          <button
-                            className="btn btn-small btn-danger"
-                            disabled={globalBusy || delBusy}
-                            title="This file's content is already hardlinked into /Processed — deleting removes only this leftover download copy. Saved-tracker restores match files by bytes, so the content is still found next time."
-                            onClick={() => deleteOrphan(o)}
-                          >
-                            Delete
-                          </button>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
+                </>
               )}
             </div>
           )}
@@ -647,6 +778,7 @@ export default function TrackerRecoveryModal({ onClose }: { onClose: () => void 
             <button
               className="btn btn-secondary"
               disabled={busy.size > 0 || orphanPicks.size === 0}
+              title="Plain video files go straight into /Processed. A packed release (RAR set / Blu-ray disc) is refused here — use To workspace, which unpacks it into a playable file first."
               onClick={moveSelectedOrphans}
             >
               Move selected ({orphanPicks.size}) to Processed
@@ -656,6 +788,20 @@ export default function TrackerRecoveryModal({ onClose }: { onClose: () => void 
           <button className="btn btn-primary" onClick={onClose}>Done</button>
         </div>
       </div>
+      {wsTarget && (
+        <div onClick={(e) => e.stopPropagation()}>
+          <WorkspaceManagerModal
+            open
+            requestId={wsTarget.requestId}
+            workspaceIndex={wsTarget.index}
+            onClose={() => {
+              setWsTarget(null);
+              load(true);
+            }}
+            onRefresh={() => load(true)}
+          />
+        </div>
+      )}
     </div>
   );
 }
