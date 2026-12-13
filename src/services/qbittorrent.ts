@@ -103,6 +103,20 @@ export class QBittorrentService {
       || /socket hang up|EPIPE|ECONNRESET|ECONNABORTED/i.test(msg);
   }
 
+  /** Drop the axios instance so a poisoned keep-alive socket can't be reused. */
+  private resetClient() {
+    const origin = String(this.client.defaults.baseURL || "").replace(/\/+$/, "");
+    this.client = axios.create({
+      baseURL: origin,
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: origin,
+        Referer: origin + "/",
+      },
+      maxRedirects: 5,
+    });
+  }
+
   private async post(url: string, data: string): Promise<void> {
     await this.ensureAuth();
     try {
@@ -112,6 +126,7 @@ export class QBittorrentService {
       if (error?.response?.status === 403 || this.isTransportError(error)) {
         // 403 = session expired. Transport error = stale/broken keep-alive socket
         // (common after a long restore scan stalls the app). Re-login and retry once.
+        if (this.isTransportError(error)) this.resetClient();
         this.cookie = null;
         await this.login();
         await this.client.post(url, data, { headers: this.getHeaders() });
@@ -133,6 +148,7 @@ export class QBittorrentService {
       return response.data as TorrentInfo[];
     } catch (error: any) {
       if (error?.response?.status === 403 || this.isTransportError(error)) {
+        if (this.isTransportError(error)) this.resetClient();
         this.cookie = null;
         await this.login();
         const response = await this.client.get("/api/v2/torrents/info", {
@@ -202,6 +218,7 @@ export class QBittorrentService {
     } catch (error: any) {
       if (error?.response?.status === 403 || this.isTransportError(error)) {
         try {
+          if (this.isTransportError(error)) this.resetClient();
           this.cookie = null;
           await this.login();
           return await fetchOnce();
