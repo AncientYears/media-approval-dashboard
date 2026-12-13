@@ -1764,6 +1764,18 @@ export function parseReleaseTags(baseName: string, vendors?: readonly string[] |
         if (!out.hdr.includes(flag)) out.hdr.push(flag);
         return;
       }
+      // Hyphen-joined HDR pair like "DV-HDR" / "DV-HDR10" (rare but real).
+      // Split only when EVERY part is an HDR flag, so "DTS-HD" is never eaten.
+      if (at.includes("-")) {
+        const hparts = at.split("-").filter(Boolean);
+        if (hparts.length > 1 && hparts.every((p) => !!hdrFlagOf(p))) {
+          for (const p of hparts) {
+            const hf = hdrFlagOf(p)!;
+            if (!out.hdr.includes(hf)) out.hdr.push(hf);
+          }
+          return;
+        }
+      }
       if (fromBracket && /^[A-Z][A-Za-z0-9.+-]{0,12}$/.test(at)) {
         // Placeholders ("[Unknown]", "[Group]", "[NoGrp]") say "not stated", so
         // they are dropped outright — neither a tag nor a group. See
@@ -1809,7 +1821,7 @@ export function parseReleaseTags(baseName: string, vendors?: readonly string[] |
       // "[imdbid-tt13622970]" is not a group: a bare IMDb id is our own id tag,
       // and the widened class above would otherwise read it as one.
       if (cand && /^tt\d{6,9}$/i.test(cand)) continue;
-      if (cand && !looksLikeCodec(cand) && !EDITION_SINGLE.has(cand.toLowerCase()) && !isPlaceholderWord(cand) && !isLanguageishWord(cand) && !isEpisodeCodeWord(cand)) {
+      if (cand && !looksLikeCodec(cand) && !EDITION_SINGLE.has(cand.toLowerCase()) && !isPlaceholderWord(cand) && !isLanguageishWord(cand) && !isEpisodeCodeWord(cand) && !hdrFlagOf(cand) && !/^remux$/i.test(cand) && !SOURCE_RE.test(cand) && !parseVideoToken(cand)) {
         out.group = cand;
         // Peel it out of the bracket so the tokenizer does not ALSO read it as
         // an unknown tag, which would print a second [AS76] bracket. The group
@@ -1897,7 +1909,7 @@ export function parseReleaseTags(baseName: string, vendors?: readonly string[] |
             // two rules for one job that disagreed about the same name.
             const inner = content.match(/-\s*([A-Za-z0-9][A-Za-z0-9-]{1,20})\s*$/);
             const cand = inner ? inner[1].replace(/-+$/, "") : null;
-            if (cand && !looksLikeCodec(cand) && !EDITION_SINGLE.has(cand.toLowerCase()) && !isPlaceholderWord(cand) && !isLanguageishWord(cand) && !isEpisodeCodeWord(cand)) {
+            if (cand && !looksLikeCodec(cand) && !EDITION_SINGLE.has(cand.toLowerCase()) && !isPlaceholderWord(cand) && !isLanguageishWord(cand) && !isEpisodeCodeWord(cand) && !hdrFlagOf(cand) && !/^remux$/i.test(cand) && !SOURCE_RE.test(cand) && !parseVideoToken(cand)) {
               out.group = cand;
               content = content.replace(/-\s*[A-Za-z0-9][A-Za-z0-9-]{1,20}\s*$/, "");
             }
