@@ -1313,7 +1313,15 @@ function isLanguageishWord(word: string): boolean {
  *  handle is not a code. The `S0xE03` spelling is included because
  *  parseEpisodeCode reads it as a real season-0 marker. */
 function isEpisodeCodeWord(word: string): boolean {
-  return /^s\d{1,2}e\d{1,3}$/i.test(word) || /^s0xe\d{1,3}$/i.test(word) || /^s\d{1,2}$/i.test(word);
+  if (/^s\d{1,2}e\d{1,3}$/i.test(word) || /^s0xe\d{1,3}$/i.test(word)) return true;
+  // Bare "Sxx" is a season code in our own generated names / season packs, but
+  // it also collides with real release groups (e.g. S56). Treat only S00-S39 as
+  // season codes; higher numbers are vanishingly rare as seasons and do appear
+  // as groups.
+  const m = word.match(/^s(\d{1,2})$/i);
+  if (!m) return false;
+  const n = Number(m[1]);
+  return n >= 0 && n <= 39;
 }
 
 /** A trailing release group, tolerating the bracket run that may close over it.
