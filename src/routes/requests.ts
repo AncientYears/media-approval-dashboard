@@ -894,6 +894,54 @@ function resolveWorkspaceRun(
   return { ok: true, ws, scripts };
 }
 
+// In-memory record of script runs that are still in flight. A run can outlive
+// the browser tab that started it (the user closes the modal — we only drop the
+// SSE feed, never the run), so the server is the only place that knows it is
+// still going. Two things depend on that: the UI must be able to REATTACH (show
+// live progress again) and the server must REFUSE to complete/delete the
+// workspace while its outputs are still being written.
+type ActiveRunEvent = { type: "progress" | "done" | "error"; data: any };
+type ActiveRun = {
+  startedAt: number;
+  lastProgress: any | null;
+  listeners: Set<(event: ActiveRunEvent) => void>;
+};
+const activeWorkspaceRuns = new Map<string, ActiveRun>();
+
+function getActiveWorkspaceRun(wsPath: string) {
+  return activeWorkspaceRuns.get(wsPath) || null;
+}
+
+function beginWorkspaceRun(wsPath: string): ActiveRun {
+  const run: ActiveRun = { startedAt: Date.now(), lastProgress: null, listeners: new Set() };
+  activeWorkspaceRuns.set(wsPath, run);
+  return run;
+}
+
+function publishWorkspaceRun(wsPath: string, type: ActiveRunEvent["type"], data: any) {
+  const run = activeWorkspaceRuns.get(wsPath);
+  if (!run) return;
+  if (type === "progress") run.lastProgress = data;
+  for (const listener of run.listeners) {
+    try {
+      listener({ type, data });
+    } catch {}
+  }
+}
+
+function endWorkspaceRun(wsPath: string) {
+  activeWorkspaceRuns.delete(wsPath);
+}
+
+function subscribeWorkspaceRun(wsPath: string, listener: (event: ActiveRunEvent) => void) {
+  const run = activeWorkspaceRuns.get(wsPath);
+  if (!run) return () => {};
+  run.listeners.add(listener);
+  return () => {
+    run.listeners.delete(listener);
+  };
+}
+
 // Link a torrent (already in qBittorrent) to the best-matching request by
 // creating a release_candidate + approval_history row, so the torrent panel and
 // version counts pick it up. Returns the linked request, or null when no match.
@@ -13051,6 +13099,9 @@ const type = request.type === "series" ? "series" : "movie";
       const workspaces = listWorkspaces(request.id, request.title);
       const ws = workspaces.find((w) => w.index === Number(index));
       if (!ws) return res.status(404).json({ error: "Workspace not found" });
+      if (getActiveWorkspaceRun(ws.path)) {
+        return res.status(409).json({ error: "A script is still running for this workspace. Wait for it to finish before completing." });
+      }
 
       const type = request.type === "series" ? "series" : "movie";
       // Series outputs go into the same canonical <Show>/<Sxx>/ layout that
@@ -13118,6 +13169,23 @@ const type = request.type === "series" ? "series" : "movie";
     }
   });
 
+  // GET /api/requests/:id/workspaces/:index/run/status - Is a script currently
+  // running for this workspace? The run outlives the modal that started it, so
+  // a reopen needs a truthful answer (and the last progress line) instead of
+  // offering "Complete & Import" against half-written output.
+  router.get("/:id/workspaces/:index/run/status", async (req: Request, res: Response) => {
+    const request = db.prepare("SELECT * FROM media_requests WHERE id = ?").get(Number(req.params.id)) as any;
+    if (!request) return res.status(404).json({ error: "Request not found" });
+    const ws = listWorkspaces(request.id, request.title).find((w) => w.index === Number(req.params.index));
+    if (!ws) return res.status(404).json({ error: "Workspace not found" });
+    const active = getActiveWorkspaceRun(ws.path);
+    res.json({
+      running: !!active,
+      startedAt: active?.startedAt ?? null,
+      progress: active?.lastProgress ?? null,
+    });
+  });
+
   // POST /api/requests/:id/workspaces/:index/run - Run the workspace's scripts
   // (inputs/ -> output/). The body may override the selected scripts with
   // `scripts: string[]`; otherwise the scripts stored in the workspace metadata
@@ -13127,46 +13195,46 @@ const type = request.type === "series" ? "series" : "movie";
       const target = resolveWorkspaceRun(db, req.params.id, req.params.index, req.body);
       if (!target.ok) return res.status(target.status).json({ error: target.error });
       const { ws, scripts } = target;
-      const results = await runWorkspaceScripts(scripts, ws.path);
-      console.log(`[Workspace] Ran ${scripts.length} script(s) on ${ws.dirName}`);
-      res.json({ success: results.every((r) => r.success), results });
+      if (getActiveWorkspaceRun(ws.path)) {
+        return res.status(409).json({ error: "A script is already running for this workspace" });
+      }
+      beginWorkspaceRun(ws.path);
+      try {
+        const results = await runWorkspaceScripts(scripts, ws.path, (p) => publishWorkspaceRun(ws.path, "progress", p));
+        const payload = { success: results.every((r) => r.success), results };
+        publishWorkspaceRun(ws.path, "done", payload);
+        console.log(`[Workspace] Ran ${scripts.length} script(s) on ${ws.dirName}`);
+        res.json(payload);
+      } catch (err: any) {
+        publishWorkspaceRun(ws.path, "error", { error: err?.message || "Run failed" });
+        throw err;
+      } finally {
+        endWorkspaceRun(ws.path);
+      }
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  // POST /api/requests/:id/workspaces/:index/run/stream - the same run, but
-  // STREAMED. Unpacking a 40 GB RAR set or remuxing a disc takes minutes and
-  // the blocking route answers only once at the very end, so the button could
-  // do nothing but say "Running…". The tools themselves print a percentage as
-  // they work (7z, unrar, mkvmerge), and those lines are forwarded as they
-  // arrive; `done` carries the same per-script results, so the manager's
-  // summary is unchanged.
-  router.post("/:id/workspaces/:index/run/stream", async (req: Request, res: Response) => {
-    const target = resolveWorkspaceRun(db, req.params.id, req.params.index, req.body);
-    if (!target.ok) return res.status(target.status).json({ error: target.error });
-    const { ws, scripts } = target;
-
+  const streamWorkspaceRun = (res: Response, req: Request, wsPath: string, onEnd: () => void) => {
     res.setHeader("Content-Type", "text/event-stream");
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "close");
     res.flushHeaders();
-    const send = (eventType: string, data: any) => {
-      res.write(`event: ${eventType}\n`);
-      res.write(`data: ${JSON.stringify(data)}\n\n`);
-    };
-
-    // A closed client must not make the run fail: the scripts keep going and
-    // their outputs still land in output/, so the only thing lost is the feed.
-    // Watch the RESPONSE, not the request — an IncomingMessage emits `close`
-    // as soon as its body has been consumed, which for a POST with a JSON body
-    // happens before the first line is sent.
     let closed = false;
+    const send = (eventType: string, data: any) => {
+      if (closed) return;
+      try {
+        res.write(`event: ${eventType}\n`);
+        res.write(`data: ${JSON.stringify(data)}\n\n`);
+      } catch {}
+    };
     res.on("close", () => {
       closed = true;
+      unsubscribe();
+      clearInterval(keepAlive);
+      onEnd();
     });
-    // SSH port-forwarding, reverse proxies and phone networks all drop an idle
-    // stream; a comment line costs nothing and is ignored by the SSE parser.
     const keepAlive = setInterval(() => {
       if (!closed) {
         try {
@@ -13174,27 +13242,90 @@ const type = request.type === "series" ? "series" : "movie";
         } catch {}
       }
     }, 15000);
-
-    try {
-      send("progress", { message: "Starting…", stage: "scan" });
-      const results = await runWorkspaceScripts(scripts, ws.path, (p) => {
-        if (!closed) send("progress", p);
-      });
-      console.log(`[Workspace] Ran ${scripts.length} script(s) on ${ws.dirName} (streamed)`);
-      if (!closed) {
-        send("done", { success: results.every((r) => r.success), results });
-        res.end();
+    const unsubscribe = subscribeWorkspaceRun(wsPath, (event) => {
+      send(event.type, event.data);
+      if (event.type === "done" || event.type === "error") {
+        clearInterval(keepAlive);
+        unsubscribe();
+        if (!closed) {
+          closed = true;
+          try {
+            res.end();
+          } catch {}
+        }
+        onEnd();
       }
-    } catch (error: any) {
-      console.error("[Workspace] Script run failed:", error);
+    });
+    // If the run finished between the lookup and the subscribe (tight race),
+    // don't hang forever.
+    if (!getActiveWorkspaceRun(wsPath)) {
+      send("error", { error: "Run is no longer active" });
+      clearInterval(keepAlive);
+      unsubscribe();
       if (!closed) {
+        closed = true;
         try {
-          send("error", { error: error.message });
           res.end();
         } catch {}
       }
+      onEnd();
+    }
+    return { send, isClosed: () => closed };
+  };
+
+  // POST /api/requests/:id/workspaces/:index/run/stream - start a run and
+  // STREAM its progress. Refuses if one is already running (use GET to attach).
+  router.post("/:id/workspaces/:index/run/stream", async (req: Request, res: Response) => {
+    const target = resolveWorkspaceRun(db, req.params.id, req.params.index, req.body);
+    if (!target.ok) return res.status(target.status).json({ error: target.error });
+    const { ws, scripts } = target;
+    if (getActiveWorkspaceRun(ws.path)) {
+      return res.status(409).json({ error: "A script is already running for this workspace" });
+    }
+
+    beginWorkspaceRun(ws.path);
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      endWorkspaceRun(ws.path);
+    };
+    const stream = streamWorkspaceRun(res, req, ws.path, () => {
+      /* client disconnected — run keeps going; finish() happens on completion */
+    });
+
+    // Replay nothing for a fresh run; announce start, then run.
+    publishWorkspaceRun(ws.path, "progress", { message: "Starting…", stage: "scan" });
+    try {
+      const results = await runWorkspaceScripts(scripts, ws.path, (p) => publishWorkspaceRun(ws.path, "progress", p));
+      console.log(`[Workspace] Ran ${scripts.length} script(s) on ${ws.dirName} (streamed)`);
+      publishWorkspaceRun(ws.path, "done", { success: results.every((r) => r.success), results });
+    } catch (error: any) {
+      console.error("[Workspace] Script run failed:", error);
+      publishWorkspaceRun(ws.path, "error", { error: error.message });
     } finally {
-      clearInterval(keepAlive);
+      finish();
+    }
+  });
+
+  // GET /api/requests/:id/workspaces/:index/run/stream - ATTACH to an
+  // already-running run (SSE). Used when the modal is reopened after the feed
+  // was dropped: it must not start a second run, only show the one in flight.
+  router.get("/:id/workspaces/:index/run/stream", async (req: Request, res: Response) => {
+    const request = db.prepare("SELECT * FROM media_requests WHERE id = ?").get(Number(req.params.id)) as any;
+    if (!request) return res.status(404).json({ error: "Request not found" });
+    const ws = listWorkspaces(request.id, request.title).find((w) => w.index === Number(req.params.index));
+    if (!ws) return res.status(404).json({ error: "Workspace not found" });
+    const active = getActiveWorkspaceRun(ws.path);
+    if (!active) return res.status(409).json({ error: "No script is currently running for this workspace" });
+
+    const stream = streamWorkspaceRun(res, req, ws.path, () => {});
+    // Bring the reattached client up to date with the latest line, then it
+    // receives live updates until done/error.
+    if (active.lastProgress) {
+      stream.send("progress", active.lastProgress);
+    } else {
+      stream.send("progress", { message: "Running…", stage: "scan" });
     }
   });
 
@@ -13208,6 +13339,9 @@ const type = request.type === "series" ? "series" : "movie";
       const workspaces = listWorkspaces(request.id, request.title);
       const ws = workspaces.find((w) => w.index === Number(index));
       if (!ws) return res.status(404).json({ error: "Workspace not found" });
+      if (getActiveWorkspaceRun(ws.path)) {
+        return res.status(409).json({ error: "A script is still running for this workspace. Wait for it to finish before deleting inputs." });
+      }
 
       const count = deleteWorkspaceInputs(ws.path);
       console.log(`[Workspace] Cleaned ${count} input(s) from ${ws.dirName}`);
@@ -13229,6 +13363,9 @@ const type = request.type === "series" ? "series" : "movie";
       const workspaces = listWorkspaces(request.id, request.title);
       const ws = workspaces.find((w) => w.index === Number(index));
       if (!ws) return res.status(404).json({ error: "Workspace not found" });
+      if (getActiveWorkspaceRun(ws.path)) {
+        return res.status(409).json({ error: "A script is still running for this workspace. Wait for it to finish before deleting files." });
+      }
 
       const deleted = deleteWorkspaceFile(ws.path, subDir, decodeURIComponent(fileName));
       if (!deleted) return res.status(404).json({ error: "File not found" });
@@ -13250,6 +13387,9 @@ const type = request.type === "series" ? "series" : "movie";
       const workspaces = listWorkspaces(request.id, request.title);
       const ws = workspaces.find((w) => w.index === Number(index));
       if (!ws) return res.status(404).json({ error: "Workspace not found" });
+      if (getActiveWorkspaceRun(ws.path)) {
+        return res.status(409).json({ error: "A script is still running for this workspace. Wait for it to finish before deleting it." });
+      }
 
       deleteWorkspace(ws.path);
       console.log(`[Workspace] Deleted entire workspace ${ws.dirName}`);

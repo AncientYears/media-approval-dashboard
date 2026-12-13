@@ -244,27 +244,15 @@ export interface ScriptProgressEvent {
   stage?: "scan" | "extract" | "remux" | "done";
 }
 
-/** Run the workspace's scripts and STREAM their progress. Unpacking a RAR set or
- *  remuxing a disc takes minutes, and the tools print a percentage as they work;
- *  the blocking variant can only answer at the very end. The final `done` event
- *  carries the same per-script results, so the summary is unchanged. */
-export async function runWorkspaceScriptsStream(
-  requestId: number,
-  workspaceIndex: number,
-  opts?: { scripts?: string[]; onProgress?: (p: ScriptProgressEvent) => void; signal?: AbortSignal },
+async function consumeRunSse(
+  resp: Response,
+  onProgress?: (p: ScriptProgressEvent) => void,
 ): Promise<{
   success: boolean;
   results: { id: string; label: string; success: boolean; message: string; extracted?: string[]; created?: string[]; errors?: string[] }[];
 }> {
-  const resp = await fetch(`/api/requests/${requestId}/workspaces/${workspaceIndex}/run/stream`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(opts?.scripts ? { scripts: opts.scripts } : {}),
-    signal: opts?.signal,
-  });
   if (!resp.ok || !resp.body) {
-    // The route answers JSON (not SSE) for the refusals that happen before the
-    // stream starts: no workspace, no scripts selected, request missing.
+    // The route answers JSON (not SSE) for refusals before the stream starts.
     let message = `Run failed (HTTP ${resp.status})`;
     try {
       const data = await resp.json();
@@ -289,11 +277,13 @@ export async function runWorkspaceScriptsStream(
       } else if (line.startsWith("data: ")) {
         const data = JSON.parse(line.slice(6));
         if (eventType === "progress") {
-          opts?.onProgress?.({
+          onProgress?.({
             scriptId: data.scriptId,
             label: data.label,
             message: data.message || "",
             percent: typeof data.percent === "number" ? data.percent : undefined,
+            index: typeof data.index === "number" ? data.index : undefined,
+            total: typeof data.total === "number" ? data.total : undefined,
             stage: data.stage,
           });
         } else if (eventType === "done") {
@@ -308,6 +298,54 @@ export async function runWorkspaceScriptsStream(
   }
   if (!result) throw new Error("Run ended without a result");
   return result;
+}
+
+/** Run the workspace's scripts and STREAM their progress. Unpacking a RAR set or
+ *  remuxing a disc takes minutes, and the tools print a percentage as they work;
+ *  the blocking variant can only answer at the very end. The final `done` event
+ *  carries the same per-script results, so the summary is unchanged. */
+export async function runWorkspaceScriptsStream(
+  requestId: number,
+  workspaceIndex: number,
+  opts?: { scripts?: string[]; onProgress?: (p: ScriptProgressEvent) => void; signal?: AbortSignal },
+): Promise<{
+  success: boolean;
+  results: { id: string; label: string; success: boolean; message: string; extracted?: string[]; created?: string[]; errors?: string[] }[];
+}> {
+  const resp = await fetch(`/api/requests/${requestId}/workspaces/${workspaceIndex}/run/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(opts?.scripts ? { scripts: opts.scripts } : {}),
+    signal: opts?.signal,
+  });
+  return consumeRunSse(resp, opts?.onProgress);
+}
+
+/** Attach to an ALREADY-RUNNING script run (SSE). The run outlives the modal
+ *  that started it, so reopening must show live progress instead of offering a
+ *  dangerous "Complete & Import" against half-written output. */
+export async function attachWorkspaceRunStream(
+  requestId: number,
+  workspaceIndex: number,
+  opts?: { onProgress?: (p: ScriptProgressEvent) => void; signal?: AbortSignal },
+): Promise<{
+  success: boolean;
+  results: { id: string; label: string; success: boolean; message: string; extracted?: string[]; created?: string[]; errors?: string[] }[];
+}> {
+  const resp = await fetch(`/api/requests/${requestId}/workspaces/${workspaceIndex}/run/stream`, {
+    method: "GET",
+    signal: opts?.signal,
+  });
+  return consumeRunSse(resp, opts?.onProgress);
+}
+
+export async function fetchWorkspaceRunStatus(requestId: number, workspaceIndex: number) {
+  const response = await api.get(`/requests/${requestId}/workspaces/${workspaceIndex}/run/status`);
+  return response.data as {
+    running: boolean;
+    startedAt: number | null;
+    progress: ScriptProgressEvent | null;
+  };
 }
 
 export async function previewNormalizeProcessed() {

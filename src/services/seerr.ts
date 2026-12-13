@@ -137,6 +137,10 @@ export interface SeerrSyncResult {
   contentKept: number;
 }
 
+// Log "kept (deleted in Seerr but has content)" once per process per request,
+// not on every 60s poll — the decision is stable until the row changes.
+const warnedKeptSeerrIds = new Set<number>();
+
 export async function syncSeerr(db: Database): Promise<SeerrSyncResult> {
   const base: SeerrSyncResult = { enabled: isSeerrConfigured(), fetched: 0, active: 0, added: 0, backfilled: 0, removed: 0, contentKept: 0 };
   if (!base.enabled) return base;
@@ -202,9 +206,10 @@ export async function syncSeerr(db: Database): Promise<SeerrSyncResult> {
 
       if (existing) {
         rowId = existing.id;
-        // Row exists — link it back to Seerr if it wasn't created via Seerr,
-        // and refresh the requested-by label when it was placeholder "Seerr".
-        const needsLink = !existing.seerr_request_id;
+        // Row exists — (re)link it to the CURRENT Seerr request. A re-request
+        // creates a new Seerr id; linking to the live one keeps the row matched
+        // and stops the "deleted in Seerr but kept" warning from lingering.
+        const needsLink = !existing.seerr_request_id || Number(existing.seerr_request_id) !== Number(req.id);
         if (needsLink) {
           db.prepare("UPDATE media_requests SET seerr_request_id = ? WHERE id = ?").run(req.id, existing.id);
           base.backfilled++;
@@ -250,9 +255,13 @@ export async function syncSeerr(db: Database): Promise<SeerrSyncResult> {
     ).get(row.id) as any)?.c > 0;
     if (hasTorrent || hasProcessed || ["DOWNLOADING", "SEEDING", "COMPLETED", "AWAITING_APPROVAL", "APPROVED"].includes(row.status)) {
       base.contentKept++;
-      console.log(`[Seerr] Request ${row.id} deleted in Seerr but kept (has content, status=${row.status})`);
+      if (!warnedKeptSeerrIds.has(row.id)) {
+        warnedKeptSeerrIds.add(row.id);
+        console.log(`[Seerr] Request ${row.id} deleted in Seerr but kept (has content, status=${row.status})`);
+      }
       continue;
     }
+    warnedKeptSeerrIds.delete(row.id);
     db.prepare("DELETE FROM media_requests WHERE id = ?").run(row.id);
     base.removed++;
     console.log(`[Seerr] Removed request ${row.id} (deleted in Seerr)`);

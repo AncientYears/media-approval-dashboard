@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from "react";
-import { fetchWorkspaces, updateWorkspaceMetadata, completeWorkspace, deleteWorkspaceFile, deleteWorkspace, runWorkspaceScriptsStream } from "../api";
+import { fetchWorkspaces, updateWorkspaceMetadata, completeWorkspace, deleteWorkspaceFile, deleteWorkspace, runWorkspaceScriptsStream, attachWorkspaceRunStream, fetchWorkspaceRunStatus } from "../api";
 import ScriptDropdown from "./ScriptDropdown";
 
 function formatBytes(bytes: number) {
@@ -54,7 +54,65 @@ export default function WorkspaceManagerModal({ open, requestId, workspaceIndex,
   };
 
   useEffect(() => {
-    if (open) load();
+    if (open) {
+      load();
+      setRunResults(null);
+    } else {
+      // Closing drops the feed (the server keeps running). State resets so a
+      // reopen reattaches cleanly instead of showing a stale/lying idle view.
+      runAbort.current?.abort();
+      runAbort.current = null;
+      setRunning(false);
+      setProgress(null);
+    }
+  }, [open, requestId, workspaceIndex]);
+
+  // The run outlives the modal (closing only drops the feed), so on open we
+  // ask the server whether this workspace is already running and, if it is,
+  // reattach to its live progress. Without this the modal would look idle and
+  // offer "Complete & Import" against half-written output.
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const status = await fetchWorkspaceRunStatus(requestId, workspaceIndex);
+        if (cancelled || !status.running) return;
+        // Already showing this run (e.g. started from this very modal).
+        if (runAbort.current) return;
+        const controller = new AbortController();
+        runAbort.current = controller;
+        setRunning(true);
+        setRunResults(null);
+        setProgress(status.progress
+          ? { message: status.progress.message, percent: status.progress.percent, index: status.progress.index, total: status.progress.total, stage: status.progress.stage }
+          : { message: "Running…" });
+        try {
+          const res = await attachWorkspaceRunStream(requestId, workspaceIndex, {
+            onProgress: (p) => !cancelled && setProgress({ message: p.message, percent: p.percent, index: p.index, total: p.total, stage: p.stage }),
+            signal: controller.signal,
+          });
+          if (!cancelled) setRunResults(res.results);
+        } catch (err: any) {
+          if (err?.name !== "AbortError" && !cancelled) {
+            setRunResults([{ id: "error", label: "Run failed", success: false, message: err?.message || "Run failed" }]);
+          }
+        } finally {
+          if (runAbort.current === controller) runAbort.current = null;
+          if (!cancelled) {
+            setRunning(false);
+            setProgress(null);
+            refreshAndReload();
+          }
+        }
+      } catch {
+        /* status check failed — leave the modal usable */
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, requestId, workspaceIndex]);
 
   useEffect(() => {
@@ -97,13 +155,29 @@ export default function WorkspaceManagerModal({ open, requestId, workspaceIndex,
       });
       setRunResults(res.results);
     } catch (err: any) {
-      // An abort is the user closing the modal, not a failed run: the server
-      // keeps going and the outputs still land, so say nothing rather than
-      // report a failure that did not happen.
-      if (err?.name !== "AbortError") {
+      if (err?.name === "AbortError") {
+        // Feed dropped (modal closed) — the server keeps running.
+      } else if (err?.message?.includes("already running")) {
+        // A run is already in flight (e.g. started elsewhere). Reattach instead
+        // of failing; the reattach effect handles the common reopen case, but
+        // this covers a manual click too.
+        try {
+          const res = await attachWorkspaceRunStream(requestId, ws.index, {
+            onProgress: (p) =>
+              setProgress({ message: p.message, percent: p.percent, index: p.index, total: p.total, stage: p.stage }),
+            signal: controller.signal,
+          });
+          setRunResults(res.results);
+        } catch (e: any) {
+          if (e?.name !== "AbortError") {
+            setRunResults([{ id: "error", label: "Run failed", success: false, message: e?.message || "Run failed" }]);
+          }
+        }
+      } else {
         setRunResults([{ id: "error", label: "Run failed", success: false, message: err?.message || "Run failed" }]);
       }
     } finally {
+      if (runAbort.current === controller) runAbort.current = null;
       setRunning(false);
       setProgress(null);
       refreshAndReload();
@@ -265,16 +339,25 @@ export default function WorkspaceManagerModal({ open, requestId, workspaceIndex,
               ))}
             </div>
           )}
+          {running && (
+            <div style={{ marginBottom: 8, color: "var(--text-secondary)", fontSize: 12 }}>
+              A script is still running on the server. Wait for it to finish before completing or deleting files.
+            </div>
+          )}
           <div className="ws-manager-actions">
             <button
-              className={`btn btn-tiny ${ws.outputCount > 0 ? "btn-primary" : "btn-secondary btn-disabled"}`}
-              disabled={ws.outputCount === 0 || meta.status === "completed"}
-              title={ws.outputCount === 0 ? "Add output files to enable" : ""}
+              className={`btn btn-tiny ${ws.outputCount > 0 && !running ? "btn-primary" : "btn-secondary btn-disabled"}`}
+              disabled={ws.outputCount === 0 || meta.status === "completed" || running}
+              title={running ? "Wait for the running script to finish" : ws.outputCount === 0 ? "Add output files to enable" : ""}
               onClick={async () => {
                 if (!confirm(`Complete "${meta.name || `Job ${ws.index}`}"? Inputs will be deleted, outputs moved to /Processed for library import.`)) return;
-                await completeWorkspace(requestId, ws.index);
-                refreshAndReload();
-                onClose();
+                try {
+                  await completeWorkspace(requestId, ws.index);
+                  refreshAndReload();
+                  onClose();
+                } catch (err: any) {
+                  alert((err as any)?.response?.data?.error || (err as any)?.message || "Complete failed");
+                }
               }}
             >
               {meta.status === "completed" ? "Completed" : "Complete & Import"}
