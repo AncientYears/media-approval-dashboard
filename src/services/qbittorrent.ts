@@ -96,13 +96,22 @@ export class QBittorrentService {
     if (!this.cookie) await this.login();
   }
 
+  private isTransportError(error: any): boolean {
+    const code = String(error?.code || error?.cause?.code || "");
+    const msg = String(error?.message || "");
+    return ["EPIPE", "ECONNRESET", "ECONNABORTED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ECONNREFUSED"].includes(code)
+      || /socket hang up|EPIPE|ECONNRESET|ECONNABORTED/i.test(msg);
+  }
+
   private async post(url: string, data: string): Promise<void> {
     await this.ensureAuth();
     try {
       await this.client.post(url, data, { headers: this.getHeaders() });
     } catch (error: any) {
       console.error(`[qBittorrent] POST ${url} failed:`, error?.response?.status, error?.response?.data || error.message);
-      if (error?.response?.status === 403) {
+      if (error?.response?.status === 403 || this.isTransportError(error)) {
+        // 403 = session expired. Transport error = stale/broken keep-alive socket
+        // (common after a long restore scan stalls the app). Re-login and retry once.
         this.cookie = null;
         await this.login();
         await this.client.post(url, data, { headers: this.getHeaders() });
@@ -114,20 +123,20 @@ export class QBittorrentService {
 
   async getTorrents(filter?: string): Promise<TorrentInfo[]> {
     await this.ensureAuth();
+    const params: Record<string, string> = {};
+    if (filter) params.filter = filter;
     try {
-      const params: Record<string, string> = {};
-      if (filter) params.filter = filter;
       const response = await this.client.get("/api/v2/torrents/info", {
         params,
         headers: this.getHeaders(),
       });
       return response.data as TorrentInfo[];
     } catch (error: any) {
-      if (error?.response?.status === 403) {
+      if (error?.response?.status === 403 || this.isTransportError(error)) {
         this.cookie = null;
         await this.login();
         const response = await this.client.get("/api/v2/torrents/info", {
-          params: filter ? { filter } : {},
+          params,
           headers: this.getHeaders(),
         });
         return response.data as TorrentInfo[];
@@ -181,13 +190,26 @@ export class QBittorrentService {
 
   async getTrackers(hash: string): Promise<{ url: string; status: string }[]> {
     await this.ensureAuth();
-    try {
+    const fetchOnce = async () => {
       const response = await this.client.get("/api/v2/torrents/trackers", {
         params: { hash },
         headers: this.getHeaders(),
       });
       return (response.data as any[]).filter((t: any) => t.url && !t.url.startsWith("**")).map((t: any) => ({ url: t.url, status: t.status === 0 ? "working" : t.status === 1 ? "updating" : t.status === 2 ? "disabled" : "error" }));
+    };
+    try {
+      return await fetchOnce();
     } catch (error: any) {
+      if (error?.response?.status === 403 || this.isTransportError(error)) {
+        try {
+          this.cookie = null;
+          await this.login();
+          return await fetchOnce();
+        } catch (retryError: any) {
+          console.error(`[qBittorrent] Get trackers failed for ${hash}:`, retryError?.response?.status || retryError.message);
+          return [];
+        }
+      }
       console.error(`[qBittorrent] Get trackers failed for ${hash}:`, error?.response?.status || error.message);
       return [];
     }
