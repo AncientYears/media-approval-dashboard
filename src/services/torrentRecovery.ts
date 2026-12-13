@@ -444,7 +444,12 @@ export function planMatches(
     };
 
     const consider = (fileIdx: number, torrentPath: string, length: number, scopeToContentDirs: boolean) => {
-      let candidates = (bySize.get(length) || []).filter((v) => !used.has(`${v.dev}:${v.ino}`));
+      // Prefer a source not yet claimed by another plan, but don't hide it when
+      // it's the only match — two trackers for the same release (or a cross-seed)
+      // legitimately point at the same bytes.
+      const allBySize = (bySize.get(length) || []);
+      const unused = allBySize.filter((v) => !used.has(`${v.dev}:${v.ino}`));
+      let candidates = unused.length > 0 ? unused : allBySize;
       // The download tree keeps every release name verbatim — nothing ever renames
       // there — so a same-length file under a different name is a different
       // release that merely shares the length (an unrelated episode, a sample),
