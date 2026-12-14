@@ -12757,13 +12757,16 @@ const type = request.type === "series" ? "series" : "movie";
             continue;
           }
         }
+        // Inode is authoritative (hardlink = same file). Name is a fallback for
+        // copies/renames. Size alone is NOT proof �?" two different files can share
+        // a size (same encode, or coincidence), which falsely linked the wrong
+        // processed file to a library entry.
         const inLibrary = linkedToLibrary
           || libraryFiles.has(e.name)
-          || (e.isDir && [...libraryFiles].some((lf) => lf.startsWith(e.name)))
-          || (size > 0 && librarySizes.has(size));
+          || (e.isDir && [...libraryFiles].some((lf) => lf.startsWith(e.name)));
         let libraryMatch = "";
         if (inLibrary) {
-          libraryMatch = libraryNameByInode.get(ino) || [...libraryFiles].find((lf) => lf === e.name || lf.startsWith(e.name)) || librarySizes.get(size) || "";
+          libraryMatch = libraryNameByInode.get(ino) || [...libraryFiles].find((lf) => lf === e.name || lf.startsWith(e.name)) || "";
         }
         files.push({ name: e.relPath, size, isDir: e.isDir, inLibrary, libraryPath: libraryMatch });
       }
